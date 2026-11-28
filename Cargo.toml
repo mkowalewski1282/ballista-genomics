@@ -32,6 +32,9 @@ datafusion-bio-function-ranges = { path = "vendor/datafusion-bio-function-ranges
 # trees per chromosome; versions taken from Cargo.lock.
 coitrees = "0.4.0"
 ahash = "0.8.12"
+# The index file of index mode shared is mapped into memory (index_file.rs).
+memmap2 = "0.9"
+
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
 prost = "0.14"
@@ -40,6 +43,10 @@ futures = "0.3"
 # bench_client: checksum - CRC-32 of the contig; version taken from Cargo.lock
 # (already used by flate2 with the same features, so no dependency rebuild).
 crc32fast = "1.5"
+
+[dev-dependencies]
+# Temporary directories in the unit tests; version taken from Cargo.lock.
+tempfile = "3.27"
 
 # coitrees 0.4.0 (the interval tree of datafusion-bio-function-ranges) vendored with patches
 # that let a built tree be written to a file and used from mapped memory - see vendor/PATCH.md.

@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use ahash::AHashMap;
 use coitrees::{BorrowedParts, COITree, IntWithMax, IntervalTree, Plain, SliceStorage};
-use datafusion::arrow::array::{Int32Array, RecordBatch, StringArray};
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::catalog::TableProvider;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -30,6 +30,7 @@ use datafusion_bio_function_ranges::{
 use futures::TryStreamExt;
 
 use crate::bio_phys_codec::{placeholder_props, recompute_with_children};
+use crate::test_util::{interval_batch, interval_schema};
 
 /// A byte buffer aligned to 64 bytes, as the buffers of an index file mapped into memory.
 struct AlignedBuf {
@@ -66,42 +67,6 @@ fn borrowed_slice<T: Plain>(values: &[T]) -> SliceStorage<T> {
 fn borrowed_tree<T: Clone + Copy + Default + Plain, I: IntWithMax + Plain>(tree: &COITree<T, I>) -> COITree<T, I> {
     let buf = AlignedBuf::shared(&tree.node_bytes());
     unsafe { COITree::from_borrowed(BorrowedParts { buf, offset: 0, parts: tree.raw_parts() }) }.unwrap()
-}
-
-fn next(state: &mut u64, bound: u64) -> u64 {
-    *state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-    (*state >> 33) % bound
-}
-
-fn interval_schema() -> SchemaRef {
-    Arc::new(Schema::new(vec![
-        Field::new("contig", DataType::Utf8, false),
-        Field::new("pos_start", DataType::Int32, false),
-        Field::new("pos_end", DataType::Int32, false),
-    ]))
-}
-
-/// `n` random half-open intervals on three chromosomes (and chrA only here when `seed` is odd).
-fn interval_batch(n: usize, seed: u64) -> RecordBatch {
-    let mut state = seed;
-    let contigs = ["chr1", "chr2", "chr10", if seed % 2 == 1 { "chrA" } else { "chr1" }];
-    let mut c = Vec::with_capacity(n);
-    let (mut s, mut e) = (Vec::with_capacity(n), Vec::with_capacity(n));
-    for _ in 0..n {
-        c.push(contigs[next(&mut state, 4) as usize]);
-        let start = next(&mut state, 50_000) as i32;
-        s.push(start);
-        e.push(start + 1 + next(&mut state, 400) as i32);
-    }
-    RecordBatch::try_new(
-        interval_schema(),
-        vec![
-            Arc::new(StringArray::from(c)),
-            Arc::new(Int32Array::from(s)),
-            Arc::new(Int32Array::from(e)),
-        ],
-    )
-    .unwrap()
 }
 
 /// The rows of `batches` as text, sorted: a row multiset independent of batch boundaries.

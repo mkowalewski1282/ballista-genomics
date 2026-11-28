@@ -20,6 +20,9 @@
 //! - `result_sink`     - `ResultSinkExec`: result mode A (row count and checksum per partition)
 //! - `row_range`       - equal split of the probe input into row ranges (`RowRangeParquetSource`)
 //! - `dist_udtf`       - registration of the operations as SQL table functions
+//! - `index_file`      - the index file of index mode shared (Arrow IPC, mapped without a copy)
+//! - `index_lock`      - building an index once per host under a lock file
+//! - `index_registry`  - the per-process registry of the current query's indexes
 //! - `runner`          - session configuration, SQL, running, proof of distribution
 //! - `scenario`        - a benchmark scenario -> SQL in the normalized schema
 
@@ -34,6 +37,9 @@ pub mod dist_options;
 pub mod dist_payload;
 pub mod dist_provider;
 pub mod dist_udtf;
+pub mod index_file;
+pub mod index_lock;
+pub mod index_registry;
 pub mod logical_codec;
 pub mod physical_codec;
 pub mod result_sink;
@@ -45,3 +51,5 @@ pub use dist_payload::{Cols, DistOp, DistPayload, TableRef};
 
 #[cfg(test)]
 mod prebuilt_tests;
+#[cfg(test)]
+mod test_util;
