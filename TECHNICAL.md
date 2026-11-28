@@ -575,6 +575,12 @@ public fields) changes only those functions.
   debug info the linker exhausted RAM and swap on the development laptop, whose Linux VM had
   3.5 GB of RAM at the time; see the comment in `Cargo.toml`). With one job a cold release build
   takes on the order of an hour on a 6-core laptop.
+- **COITree variant.** `coitrees` picks its tree implementation at compile time: `AVXCOITree`
+  with AVX2, `NeonCOITree` with NEON, `BasicCOITree` otherwise. polars-bio 0.37.0 builds its Linux
+  x86_64 wheel with `-Ctarget-cpu=skylake` (its `publish_to_pypi.yml`), so its kernels use the AVX
+  variant. `.cargo/config.toml` sets the same target CPU for `x86_64-unknown-linux-gnu`, so both
+  engines run the same variant (COITree variant: avx, matching the polars-bio wheel). Builds
+  before this setting used `BasicCOITree` on x86_64.
 
 ## 11. Reproducing the plans
 
