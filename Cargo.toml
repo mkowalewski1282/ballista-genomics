@@ -36,6 +36,11 @@ futures = "0.3"
 # (already used by flate2 with the same features, so no dependency rebuild).
 crc32fast = "1.5"
 
+# coitrees 0.4.0 (the interval tree of datafusion-bio-function-ranges) vendored with patches
+# that let a built tree be written to a file and used from mapped memory - see vendor/PATCH.md.
+[patch.crates-io]
+coitrees = { path = "vendor/coitrees" }
+
 # The development machine has only 3.5GB of RAM - linking these binaries (Ballista
 # scheduler + executor + all of DataFusion + bio-function-ranges) with full debug info
 # (-C debuginfo=2) exhausted swap and risked hanging WSL again. Disabling debug info

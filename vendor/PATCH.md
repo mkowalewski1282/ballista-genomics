@@ -1,9 +1,64 @@
-# Local patches: datafusion-bio-function-ranges
+# Local patches: vendored crates
 
 **This is NOT a fork of Ballista or Sail** (the project deliberately avoids forking the
-distributed engines). These are **visibility** fixes in a helper library
-(`datafusion-bio-function-ranges`, biodatageeks, Apache-2.0), vendored locally only
-because upstream does not have them yet.
+distributed engines). Two helper libraries are vendored locally:
+
+- `datafusion-bio-function-ranges` (biodatageeks, Apache-2.0) - the interval algorithms; two
+  **visibility** patches (Patch 1 and 2 below) and the logic patches listed first;
+- `coitrees` 0.4.0 (Daniel C. Jones, MIT) - the interval tree used by those algorithms; a
+  logic patch (L1).
+
+## LOGIC PATCHES (not visibility-only)
+
+These patches change code, not only visibility, so they are listed first and apart from the
+visibility patches. Every place in the code carries the comment
+`// LOGIC PATCH (ballista-genomics): <what and why>`. None of them changes an algorithm: the
+trees are built and queried by the same code, and each patch has tests that compare the results
+with and without it.
+
+### L1. coitrees: fixed node layout, borrowed node storage, export of the nodes
+
+**What.**
+- `#[repr(C)]` on `IntervalNode` in the three tree variants (`nosimd.rs`, `avx.rs`,
+  `neon.rs`). In `avx.rs` and `neon.rs` the fields are reordered so that the SIMD lanes come
+  first - the order the default (`repr(Rust)`) layout already used - so a node keeps its size
+  (AVX: 128, 160 and 96 bytes for metadata `u32`, `usize` and `()`; basic: 24, 32 and 20).
+- `src/storage.rs` (new): `NodeStorage` holds a tree's nodes either in an owned `Vec` (as
+  upstream) or in a shared read-only buffer (`Arc<dyn AsRef<[u8]> + Send + Sync>`, an index
+  file mapped into memory), and dereferences to `&[IntervalNode]` in both cases. The trees keep
+  a `NodeStorage` instead of a `Vec`; their iterators take a slice instead of `&Vec`.
+- New methods of every tree: `raw_parts()` (node count, interval count, root, height),
+  `node_bytes()` (the memory image of the node array, written field by field into zeroed nodes
+  so that padding bytes are zeros - a copy, made only when an index file is written), the
+  `unsafe` constructor `from_borrowed()` (checks bounds, alignment and the root index), and
+  `node_size()`/`node_align()`; at the crate root `VARIANT` (`"avx"`, `"neon"` or `"basic"`)
+  and `node_size()`/`node_align()` of `COITree<T, I>`.
+
+**Where.** `vendor/coitrees/src/{lib.rs, storage.rs, nosimd.rs, avx.rs, neon.rs}`.
+
+**Why it could not be done otherwise.** A `COITree` has private fields, no serialization, and
+is built only from intervals into its own `Vec`. Sharing one built tree between executor
+processes on a host without a copy per process requires the tree to read its nodes from a
+mapped file: a fixed node layout and a node storage that is not a `Vec`.
+
+**Proof that the algorithm is unchanged.** `borrowed_tree_answers_like_owned` (10 000 random
+intervals, 1 000 queries: `query`, `query_count` and `coverage` identical, and the same set of
+all intervals) and `borrowed_trees_of_the_kernel_types_round_trip` (the kernel's
+`COITree<usize, u32>` and `COITree<(), u32>`, an empty and a one-node tree), in
+`vendor/coitrees/src/lib.rs`; run with `cargo test -p coitrees --lib` on the AVX variant and,
+with `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=x86-64"`, on the basic
+one. The NEON variant has the same changes but compiles only on aarch64; it is not built on the
+x86_64 machines of this project.
+
+**Copy.** `coitrees` 0.4.0 from crates.io (checksum
+`240f9610db0e586042f50260506972820ef10d5eb9a0e867a00f8cfe0a238be3`), `src/`, `LICENSE` (MIT,
+unchanged) and `README.md`; not copied: `tests/`, `examples/`, `bench/` and, in `Cargo.toml`,
+the dev-dependencies and profiles (see the comment there). The workspace `Cargo.toml` points
+crates.io's `coitrees` at the copy (`[patch.crates-io]`). Known upstream issue, unrelated to the
+patch: `AVXCOITreeIterator::size_hint` subtracts with overflow in debug builds (reproduced on
+the pristine 0.4.0); the kernel does not iterate trees.
+
+# Visibility patches: datafusion-bio-function-ranges
 
 ## Origin and licence
 
