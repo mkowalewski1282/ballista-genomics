@@ -39,6 +39,7 @@ use ballista_genomics::checksum::Checksum;
 use ballista_genomics::cli::{optional, parse_flags, required};
 use ballista_genomics::cluster::bio_ballista_config;
 use ballista_genomics::dist_options::{DistOptions, ResultMode};
+use ballista_genomics::dist_udtf::remove_issued_index_dirs;
 use ballista_genomics::runner::{
     connect_with_options, extract_text, grpc_max_message_bytes, target_partitions,
 };
@@ -364,6 +365,8 @@ async fn main() {
             })
         }
     };
+    // The client's queries have finished: their index files are no longer needed.
+    remove_issued_index_dirs();
     match line {
         Ok(line) => println!("{line}"),
         Err(e) => {

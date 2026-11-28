@@ -44,8 +44,9 @@ use datafusion_proto::protobuf::PhysicalPlanNode;
 use crate::codec_io::*;
 use crate::coverage_node::{build_count_overlaps_exec, DistCoverageExec};
 use crate::physical_codec::IntervalJoinPhysicalCodec;
-use crate::dist_options::ResultMode;
-use crate::dist_payload::DistOp;
+use crate::dist_options::{IndexMode, ResultMode};
+use crate::dist_payload::{Cols, DistOp, TableRef};
+use crate::indexed_probe::{IndexedProbeExec, ProbeOp};
 use crate::result_sink::{NormalizedColumns, ResultSinkExec};
 use crate::row_range::{with_row_range, FileRowRange, RowRangeParquetSource};
 
@@ -57,6 +58,7 @@ const TAG_NEAREST: u8 = 3;
 const TAG_COVERAGE: u8 = 4;
 const TAG_ROW_RANGE_SCAN: u8 = 5;
 const TAG_RESULT_SINK: u8 = 6;
+const TAG_INDEXED_PROBE: u8 = 7;
 
 #[derive(Debug)]
 pub struct BioRangesPhysicalCodec {
@@ -507,6 +509,93 @@ fn decode_result_sink(
     Ok(Arc::new(ResultSinkExec::try_new(input, op, mode, NormalizedColumns(columns))?))
 }
 
+/// `IndexedProbeExec` (`indexed_probe.rs`): the operation, the query's index options, the
+/// indexed table, the result schema and the kernel template - a small plan of its own (no data;
+/// the indexed input appears only as a file scan), serialized with this codec. The probe input
+/// is the node's child.
+fn encode_indexed_probe(node: &IndexedProbeExec, codec: &BioRangesPhysicalCodec, buf: &mut Vec<u8>) -> Result<()> {
+    write_magic(buf, BIO_PHYS_MAGIC);
+    write_u8(buf, TAG_INDEXED_PROBE);
+    match node.op {
+        ProbeOp::Overlap { swapped, strict } => {
+            write_u8(buf, 0);
+            write_bool(buf, swapped);
+            write_bool(buf, strict);
+        }
+        ProbeOp::Nearest { k, include_overlaps, compute_distance, strict } => {
+            write_u8(buf, 1);
+            write_u32(buf, k);
+            write_bool(buf, include_overlaps);
+            write_bool(buf, compute_distance);
+            write_bool(buf, strict);
+        }
+        ProbeOp::Coverage { coverage, strict } => {
+            write_u8(buf, 2);
+            write_bool(buf, coverage);
+            write_bool(buf, strict);
+        }
+        ProbeOp::Subtract { strict } => {
+            write_u8(buf, 3);
+            write_bool(buf, strict);
+        }
+    }
+    write_bytes(buf, &node.query_id.to_le_bytes());
+    write_u8(buf, node.index_mode as u8);
+    write_str(buf, &node.index_dir.to_string_lossy());
+    write_str(buf, &node.indexed.name);
+    write_str(buf, &node.indexed.path);
+    write_cols(buf, &node.indexed_cols.as_tuple());
+    write_cols(buf, &node.probe_cols.as_tuple());
+    write_schema(buf, node.schema.as_ref())?;
+    let mut template = Vec::new();
+    PhysicalPlanNode::try_from_physical_plan(Arc::clone(&node.template), codec)?.try_encode(&mut template)?;
+    write_bytes(buf, &template);
+    Ok(())
+}
+
+fn decode_indexed_probe(
+    codec: &BioRangesPhysicalCodec,
+    buf: &[u8],
+    pos: &mut usize,
+    inputs: &[Arc<dyn ExecutionPlan>],
+    registry: &TaskContext,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let op = match read_u8(buf, pos)? {
+        0 => ProbeOp::Overlap { swapped: read_bool(buf, pos)?, strict: read_bool(buf, pos)? },
+        1 => ProbeOp::Nearest {
+            k: read_u32(buf, pos)?,
+            include_overlaps: read_bool(buf, pos)?,
+            compute_distance: read_bool(buf, pos)?,
+            strict: read_bool(buf, pos)?,
+        },
+        2 => ProbeOp::Coverage { coverage: read_bool(buf, pos)?, strict: read_bool(buf, pos)? },
+        3 => ProbeOp::Subtract { strict: read_bool(buf, pos)? },
+        other => {
+            return Err(DataFusionError::Internal(format!("IndexedProbeExec: invalid operation tag {other}")));
+        }
+    };
+    let id = read_bytes(buf, pos)?;
+    let query_id = u128::from_le_bytes(
+        id.try_into().map_err(|_| DataFusionError::Internal("IndexedProbeExec: bad query id".into()))?,
+    );
+    let index_mode = IndexMode::from_tag(read_u8(buf, pos)?)?;
+    let index_dir = std::path::PathBuf::from(read_str(buf, pos)?);
+    let indexed = TableRef::new(read_str(buf, pos)?, read_str(buf, pos)?);
+    let (c, s, e) = read_cols(buf, pos)?;
+    let indexed_cols = Cols(c, s, e);
+    let (c, s, e) = read_cols(buf, pos)?;
+    let probe_cols = Cols(c, s, e);
+    let schema = read_schema(buf, pos)?;
+    let template = PhysicalPlanNode::try_decode(read_bytes(buf, pos)?)?.try_into_physical_plan(registry, codec)?;
+    let probe = inputs
+        .first()
+        .ok_or_else(|| DataFusionError::Internal("IndexedProbeExec: missing input".into()))?
+        .clone();
+    Ok(Arc::new(IndexedProbeExec::try_new(
+        op, query_id, index_mode, index_dir, indexed, indexed_cols, probe, probe_cols, schema, template,
+    )?))
+}
+
 impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
     fn try_encode(
         &self,
@@ -525,6 +614,9 @@ impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
         }
         if let Some(c) = node.downcast_ref::<DistCoverageExec>() {
             return encode_coverage(c, buf);
+        }
+        if let Some(probe) = node.downcast_ref::<IndexedProbeExec>() {
+            return encode_indexed_probe(probe, self, buf);
         }
         if let Some(sink) = node.downcast_ref::<ResultSinkExec>() {
             encode_result_sink(sink, buf);
@@ -555,6 +647,7 @@ impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
             TAG_COVERAGE => decode_coverage(buf, &mut pos, inputs),
             TAG_ROW_RANGE_SCAN => decode_row_range_scan(buf, &mut pos, registry),
             TAG_RESULT_SINK => decode_result_sink(buf, &mut pos, inputs),
+            TAG_INDEXED_PROBE => decode_indexed_probe(self, buf, &mut pos, inputs, registry),
             other => Err(DataFusionError::Internal(format!(
                 "BioRangesPhysicalCodec: unknown operation tag {other}"
             ))),

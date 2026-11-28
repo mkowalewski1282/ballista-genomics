@@ -88,7 +88,7 @@ impl IndexMode {
         }
     }
 
-    fn from_tag(tag: u8) -> Result<Self> {
+    pub fn from_tag(tag: u8) -> Result<Self> {
         [IndexMode::Shared, IndexMode::Local]
             .get(tag as usize)
             .copied()

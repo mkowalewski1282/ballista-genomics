@@ -280,15 +280,9 @@ impl FileSource for RowRangeParquetSource {
     }
 }
 
-/// The probe scan of `table` in `parts` partitions (see the module documentation); `projection`
-/// as in `TableProvider::scan`.
-pub async fn row_range_scan(
-    table: &TableRef,
-    parts: usize,
-    projection: Option<&Vec<usize>>,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    // The scan as DataFusion plans it for this table (file listing, schema, reader options of
-    // the shared session configuration); only its file groups are replaced below.
+/// The scan DataFusion plans for `table` (file listing, schema, reader options of the shared
+/// session configuration) and its files in path order, each once and whole.
+async fn planned_scan(table: &TableRef) -> Result<(FileScanConfig, Vec<PartitionedFile>)> {
     let session = SessionContext::new_with_config(bio_session_config());
     register_source(&session, table).await?;
     let provider = session.table_provider(table.name.as_str()).await?;
@@ -298,8 +292,8 @@ pub async fn row_range_scan(
         .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>())
         .ok_or_else(|| {
             DataFusionError::Internal(format!("row_range_scan: {} is not a file scan", table.path))
-        })?;
-
+        })?
+        .clone();
     let mut files: Vec<PartitionedFile> =
         config.file_groups.iter().flat_map(|g| g.iter().cloned()).collect();
     files.sort_by(|a, b| a.object_meta.location.cmp(&b.object_meta.location));
@@ -307,17 +301,42 @@ pub async fn row_range_scan(
     for file in &mut files {
         file.range = None;
     }
+    Ok((config, files))
+}
 
+/// Row counts of the Parquet files of a scan (footers only).
+fn parquet_rows(files: &[PartitionedFile]) -> Result<Vec<FileRows>> {
+    let local = LocalFileSystem::new();
+    let paths = files
+        .iter()
+        .map(|f| {
+            let path = local.path_to_filesystem(&f.object_meta.location)?;
+            Ok(path.to_string_lossy().into_owned())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    read_file_rows(&paths)
+}
+
+/// Rows of a Parquet table from its footers; `None` for another format (CSV).
+pub async fn table_rows(table: &TableRef) -> Result<Option<u64>> {
+    let (config, files) = planned_scan(table).await?;
+    if !config.file_source().is::<ParquetSource>() {
+        return Ok(None);
+    }
+    Ok(Some(parquet_rows(&files)?.iter().map(|f| f.rows).sum()))
+}
+
+/// The probe scan of `table` in `parts` partitions (see the module documentation); `projection`
+/// as in `TableProvider::scan`.
+pub async fn row_range_scan(
+    table: &TableRef,
+    parts: usize,
+    projection: Option<&Vec<usize>>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    // The scan as DataFusion plans it for this table; only its file groups are replaced below.
+    let (config, files) = planned_scan(table).await?;
     let builder = if config.file_source().is::<ParquetSource>() {
-        let local = LocalFileSystem::new();
-        let paths = files
-            .iter()
-            .map(|f| {
-                let path = local.path_to_filesystem(&f.object_meta.location)?;
-                Ok(path.to_string_lossy().into_owned())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let rows = read_file_rows(&paths)?;
+        let rows = parquet_rows(&files)?;
         let groups = split_rows(&rows, parts);
         let rows_per_partition = groups.iter().map(|g| g.iter().map(|s| s.rows).sum()).collect();
         let file_groups = groups

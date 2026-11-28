@@ -12,11 +12,28 @@ use datafusion::logical_expr::Expr;
 use datafusion::scalar::ScalarValue;
 
 use crate::dist_options::{fresh_query_id, DistOptions};
+use crate::index_registry::query_dir;
 use crate::dist_payload::{Cols, DistOp, DistPayload, DistQuery, TableRef};
 use crate::dist_provider::DistBioProvider;
 
 /// `options` are the client's query options; every call (every query) gets a fresh
 /// `query_id` on top of them.
+/// Index directories of the queries this process issued (index mode shared).
+static ISSUED_INDEX_DIRS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Removes the index directories of the queries this client issued - called when its queries
+/// have finished, so index files do not outlive their queries (the executors also remove a
+/// previous query's directory when the next query arrives, `index_registry.rs`).
+pub fn remove_issued_index_dirs() {
+    for dir in ISSUED_INDEX_DIRS.lock().unwrap().drain(..) {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("warning: removing the index directory {}: {e}", dir.display()),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct DistTableFunction {
     op: DistOp,
@@ -238,6 +255,10 @@ impl TableFunctionImpl for DistTableFunction {
             payload,
             options: self.options.clone().with_query_id(fresh_query_id()),
         };
+        ISSUED_INDEX_DIRS
+            .lock()
+            .unwrap()
+            .push(query_dir(&query.options.index_dir, query.options.query_id));
         // TableFunctionImpl::call is synchronous, while building the provider requires
         // async - the same pattern the vendored crate itself uses (table_function.rs).
         let provider = tokio::task::block_in_place(|| {

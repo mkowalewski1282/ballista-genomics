@@ -25,23 +25,29 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::projection::ProjectionExpr;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::joins::PartitionMode;
+use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::prelude::{CsvReadOptions, ParquetReadOptions, SessionContext as DFSessionContext};
 use datafusion_bio_function_ranges::{
     BioSessionExt, FilterOp, IntervalJoinExec, MergeProvider, NearestProvider, OverlapProvider,
     SubtractProvider,
 };
 
+use crate::bio_phys_codec::recompute_with_children;
+use crate::dist_options::OverlapSide;
+use crate::indexed_probe::{IndexedProbeExec, ProbeOp};
+use crate::row_range::{row_range_scan, table_rows};
+
 use crate::broadcast::check_broadcast_fits;
 use crate::coverage_node::DistCoverageProvider;
-use crate::dist_payload::{DistPayload, DistQuery, TableRef};
+use crate::dist_payload::{Cols, DistPayload, DistQuery, TableRef};
 use crate::result_sink::{normalized_columns, result_mode_schema, ResultSinkExec};
-use crate::physical_codec::{INTERVAL_JOIN_ALGORITHM, INTERVAL_JOIN_LOW_MEMORY};
 use crate::runner::{bio_session_config, grpc_max_message_bytes};
 
 pub struct DistBioProvider {
     inner: Arc<dyn TableProvider>,
     query: DistQuery,
+    /// The provider's own session with the tables of the query registered.
+    session: Arc<DFSessionContext>,
 }
 
 impl fmt::Debug for DistBioProvider {
@@ -57,6 +63,36 @@ impl DistBioProvider {
 
     pub fn query(&self) -> &DistQuery {
         &self.query
+    }
+
+    /// Overlap in one stage (`indexed_probe.rs`): the indexed side chosen by
+    /// `BIO_OVERLAP_INDEX_SIDE`, the other side read in P equal parts.
+    async fn scan_overlap(
+        &self,
+        state: &dyn Session,
+        df1: &TableRef,
+        df2: &TableRef,
+        cols: &Cols,
+        strict: bool,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let options = &self.query.options;
+        let swapped = overlap_indexes_df1(options.overlap_side, df1, df2).await?;
+        let (indexed, probe) = if swapped { (df1, df2) } else { (df2, df1) };
+        let filter_op = if strict { FilterOp::Strict } else { FilterOp::Weak };
+        let schema = self.inner.schema();
+        let template =
+            overlap_template(&self.session, state, indexed, probe, cols, filter_op, swapped, &schema).await?;
+        let probe_scan = row_range_scan(probe, state.config().target_partitions(), None).await?;
+        Ok(Arc::new(IndexedProbeExec::for_query(
+            ProbeOp::Overlap { swapped, strict },
+            options,
+            indexed.clone(),
+            cols.clone(),
+            probe_scan,
+            cols.clone(),
+            schema,
+            template,
+        )?))
     }
 
     /// Builds its own, one-off bio session (it does not share state with the query's
@@ -184,7 +220,7 @@ impl DistBioProvider {
             }
         };
 
-        Ok(Self { inner, query })
+        Ok(Self { inner, query, session })
     }
 }
 
@@ -248,49 +284,88 @@ fn is_parquet_source(path: &Path) -> bool {
     }
 }
 
-/// Resolves the mode of `IntervalJoinExec` (overlap) from `Auto` to `CollectLeft` already
-/// during physical planning in the scheduler.
-///
-/// A node produced by `IntervalJoinPhysicalOptimizationRule` has mode `Auto`
-/// (`with_config_rt_bio()` removes the `join_selection` rule), and in it both inputs have an
-/// unspecified distribution. Before sending a task, the Ballista 55 scheduler narrows the plan's
-/// leaves to the partitions of that task (`restrict_plan_to_partitions`), sparing only the
-/// inputs that must be merged - so with `Auto` it also narrowed the left (build) side, and the
-/// codec, which turned `Auto` into `CollectLeft` only at decode time, built the index from a
-/// slice of the left table (lost pairs). Ballista 53 sent every task the whole stage plan, so
-/// that was enough there.
-///
-/// `CollectLeft` requires `SinglePartition` for the left side: the planner inserts a
-/// `CoalescePartitionsExec` above it, which the scheduler does not narrow, and each join task
-/// indexes the whole left side and shares the right side with the other tasks - the same
-/// algorithm (COITrees) and the same mode as before, just fixed earlier. Cost: with several
-/// partitions the left side becomes a separate stage (scan -> shuffle), read in full by every
-/// join task. The algorithm and memory mode come from the same constants as in the codec (the
-/// node has no getters).
-fn collect_left_at_planning(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
-    plan.transform_up(|node| {
-        let Some(join) = node.downcast_ref::<IntervalJoinExec>() else {
-            return Ok(Transformed::no(node));
-        };
-        if join.mode != PartitionMode::Auto {
-            return Ok(Transformed::no(node));
-        }
-        let resolved: Arc<dyn ExecutionPlan> = Arc::new(IntervalJoinExec::try_new(
-            Arc::clone(&join.left),
-            Arc::clone(&join.right),
-            join.on.clone(),
-            join.filter.clone(),
-            join.intervals.clone(),
-            &join.join_type,
-            join.projection.clone(),
-            PartitionMode::CollectLeft,
-            join.null_equals_null,
-            INTERVAL_JOIN_ALGORITHM,
-            INTERVAL_JOIN_LOW_MEMORY,
-        )?);
-        Ok(Transformed::yes(resolved))
+/// Overlap with the indexed side chosen by `side`: the smaller input (by the row counts in the
+/// Parquet footers; a tie or an input without footers, e.g. CSV, -> df2) or always df2.
+async fn overlap_indexes_df1(side: OverlapSide, df1: &TableRef, df2: &TableRef) -> Result<bool> {
+    if side == OverlapSide::Right {
+        return Ok(false);
+    }
+    Ok(match (table_rows(df1).await?, table_rows(df2).await?) {
+        (Some(rows1), Some(rows2)) => rows1 < rows2,
+        _ => false,
     })
-    .data()
+}
+
+/// The template of the overlap kernel (see `indexed_probe.rs`): the plan `OverlapProvider`
+/// makes with `indexed` as the build side of the interval join, the probe side replaced by an
+/// empty stand-in, and - when df1 is indexed - a projection that puts the columns back in the
+/// order and under the names of the result (`left_*` = df1, `right_*` = df2). Selecting and
+/// renaming columns does not copy data.
+async fn overlap_template(
+    session: &Arc<DFSessionContext>,
+    state: &dyn Session,
+    indexed: &TableRef,
+    probe: &TableRef,
+    cols: &Cols,
+    filter_op: FilterOp,
+    swapped: bool,
+    result_schema: &SchemaRef,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let schema_of = |name: &str| {
+        let session = Arc::clone(session);
+        let name = name.to_string();
+        async move { Ok::<_, DataFusionError>(session.table(&name).await?.schema().as_arrow().clone()) }
+    };
+    // OverlapProvider(left = a, right = b) builds on b (its SQL reads `FROM b, a`).
+    let provider = OverlapProvider::new(
+        Arc::clone(session),
+        probe.name.clone(),
+        indexed.name.clone(),
+        schema_of(&probe.name).await?,
+        schema_of(&indexed.name).await?,
+        cols.as_vec(),
+        cols.as_vec(),
+        filter_op,
+    );
+    let plan = provider.scan(state, None, &[], None).await?;
+    let template = plan
+        .transform_up(|node| {
+            let Some(join) = node.downcast_ref::<IntervalJoinExec>() else {
+                return Ok(Transformed::no(node));
+            };
+            let stand_in: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(join.right.schema()));
+            let left = Arc::clone(&join.left);
+            Ok(Transformed::yes(recompute_with_children(node, vec![left, stand_in])?))
+        })
+        .data()?;
+    let template = if swapped {
+        // The provider named the probe side (df2) `left_*` and the indexed side (df1) `right_*`.
+        let from = template.schema();
+        let exprs = result_schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let name = field.name();
+                let source = match name.strip_prefix("left_") {
+                    Some(rest) => format!("right_{rest}"),
+                    None => format!("left_{}", name.strip_prefix("right_").unwrap_or(name)),
+                };
+                let index = from.index_of(&source)?;
+                Ok(ProjectionExpr::new(Arc::new(Column::new(&source, index)), name.clone()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Arc::new(ProjectionExec::try_new(exprs, template)?) as Arc<dyn ExecutionPlan>
+    } else {
+        template
+    };
+    if template.schema().fields() != result_schema.fields() {
+        return Err(DataFusionError::Internal(format!(
+            "overlap template schema {:?} differs from the result schema {:?}",
+            template.schema(),
+            result_schema
+        )));
+    }
+    Ok(template)
 }
 
 #[async_trait]
@@ -316,22 +391,30 @@ impl TableProvider for DistBioProvider {
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let mode = self.query.options.result_mode;
-        // In result mode A the projection and the limit refer to the sink's rows, not to the
-        // operation's result: the operation is planned whole and the sink goes on top.
-        let plan = if mode.is_mode_a() {
-            self.inner.scan(state, None, filters, None).await?
+        let plan = if let DistPayload::Overlap { left, right, cols, strict } = &self.query.payload {
+            let plan = self.scan_overlap(state, left, right, cols, *strict).await?;
+            if !mode.is_mode_a() {
+                return project_columns(plan, projection);
+            }
+            plan
         } else {
-            self.inner.scan(state, projection, filters, limit).await?
+            // In result mode A the projection and the limit refer to the sink's rows, not to the
+            // operation's result: the operation is planned whole and the sink goes on top.
+            let plan = if mode.is_mode_a() {
+                self.inner.scan(state, None, filters, None).await?
+            } else {
+                self.inner.scan(state, projection, filters, limit).await?
+            };
+            // The broadcast guard: physical planning happens in the scheduler, so the error
+            // reaches the client as a query error instead of hanging the query when tasks
+            // are sent to the executors.
+            let grpc_limit = grpc_max_message_bytes().map_err(DataFusionError::Configuration)?;
+            check_broadcast_fits(&plan, grpc_limit)?;
+            if !mode.is_mode_a() {
+                return Ok(plan);
+            }
+            plan
         };
-        let plan = collect_left_at_planning(plan)?;
-        // The broadcast guard: physical planning happens in the scheduler, so the error
-        // reaches the client as a query error instead of hanging the query when tasks
-        // are sent to the executors.
-        let grpc_limit = grpc_max_message_bytes().map_err(DataFusionError::Configuration)?;
-        check_broadcast_fits(&plan, grpc_limit)?;
-        if !mode.is_mode_a() {
-            return Ok(plan);
-        }
         let payload = &self.query.payload;
         let columns = normalized_columns(payload.op(), payload.cols());
         let sink = Arc::new(ResultSinkExec::try_new(plan, payload.op(), mode, columns)?);

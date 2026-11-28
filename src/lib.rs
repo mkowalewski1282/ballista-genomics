@@ -21,6 +21,7 @@
 //! - `row_range`       - equal split of the probe input into row ranges (`RowRangeParquetSource`)
 //! - `dist_udtf`       - registration of the operations as SQL table functions
 //! - `index_file`      - the index file of index mode shared (Arrow IPC, mapped without a copy)
+//! - `indexed_probe`   - `IndexedProbeExec`: an indexed operation in one stage, the index built once
 //! - `index_lock`      - building an index once per host under a lock file
 //! - `index_registry`  - the per-process registry of the current query's indexes
 //! - `runner`          - session configuration, SQL, running, proof of distribution
@@ -38,6 +39,7 @@ pub mod dist_payload;
 pub mod dist_provider;
 pub mod dist_udtf;
 pub mod index_file;
+pub mod indexed_probe;
 pub mod index_lock;
 pub mod index_registry;
 pub mod logical_codec;

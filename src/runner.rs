@@ -302,6 +302,8 @@ pub async fn run(op: DistOp) -> Result<()> {
         Err(e) => eprintln!("WARNING: EXPLAIN ANALYZE could not be parsed: {e}"),
     }
 
+    // The queries of this client have finished: their index files are no longer needed.
+    crate::dist_udtf::remove_issued_index_dirs();
     Ok(())
 }
 

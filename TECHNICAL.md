@@ -79,7 +79,12 @@ Module map:
 |---|---|
 | `dist_udtf` | `DistTableFunction`: the `dist_*` SQL table functions, argument parsing |
 | `dist_payload` | `DistOp` (operation tag), `DistPayload` (constructor arguments), `TableRef`, `Cols` |
-| `dist_provider` | `DistBioProvider` (wrapper `TableProvider`), `collect_left_at_planning` |
+| `dist_provider` | `DistBioProvider` (wrapper `TableProvider`); the overlap plan (indexed side, kernel template) |
+| `dist_options` | `DistOptions`: result mode, index mode, overlap index side, index directory, `query_id` |
+| `indexed_probe` | `IndexedProbeExec`: an indexed operation in one stage, the index built once |
+| `index_file`, `index_lock`, `index_registry` | the index file (mapped, no copy), the build-once lock protocol, the per-process registry |
+| `row_range` | `RowRangeParquetSource`, `row_range_scan`: the probe input in P equal parts of rows |
+| `result_sink` | `ResultSinkExec`: result mode A |
 | `coverage_node` | `DistCoverageProvider`, `DistCoverageExec`, `build_count_overlaps_exec` |
 | `logical_codec` | `BioDistLogicalCodec` |
 | `bio_phys_codec` | `BioRangesPhysicalCodec`, `placeholder_props`, `recompute_with_children` |
@@ -168,8 +173,9 @@ Ballista's own nodes (`ShuffleWriterExec`, `ShuffleReaderExec`, ...) go through 
 physical codec; our nodes go through the chain
 
 ```text
-BioRangesPhysicalCodec        magic 0xD1570003 + tag: MergeExec, SubtractExec, NearestExec, DistCoverageExec
-  -> IntervalJoinPhysicalCodec   magic 0xD1570002: IntervalJoinExec
+BioRangesPhysicalCodec        magic 0xD1570003 + tag: MergeExec, SubtractExec, NearestExec, DistCoverageExec,
+                                DataSourceExec with RowRangeParquetSource, ResultSinkExec, IndexedProbeExec
+  -> IntervalJoinPhysicalCodec   magic 0xD1570002: IntervalJoinExec (in the overlap template)
        -> BallistaPhysicalExtensionCodec (Ballista's default)
 ```
 
@@ -178,6 +184,9 @@ inputs }`), so each codec writes only the node's own parameters:
 
 | Node | Serialized | Rebuilt on the executor |
 |---|---|---|
+| `IndexedProbeExec` | the operation and its flags, `query_id`, index mode and `BIO_INDEX_DIR`, the indexed table (name, path) and columns, the probe columns, the result schema, **the kernel template as a nested plan** (encoded with this codec: no data, the indexed input only as a file scan) | `IndexedProbeExec::try_new` with the probe input (the node's child) |
+| `DataSourceExec` with `RowRangeParquetSource` | the same scan with the plain `ParquetSource` (datafusion-proto), the planned rows per partition, the row range of every file | the scan with `RowRangeParquetSource` and the files' row ranges (`ParquetRowSelection`) |
+| `ResultSinkExec` | operation, result mode, the normalized column mapping | `ResultSinkExec::try_new` |
 | `IntervalJoinExec` | `on` pairs and the filter expression as `PhysicalExprNode` (`serialize_physical_expr`), the filter's column indices and sides, `join_type`, `partition_mode`, `null_equals_null`, algorithm, low-memory flag | the filter's intermediate schema from the column indices and the input schemas; `ColIntervals` with `parse_intervals` (the function the optimizer rule uses); the node with `IntervalJoinExec::try_new` |
 | `MergeExec` | `strict`, output schema, columns, `min_dist` | struct literal (patch 2) |
 | `SubtractExec` | `strict`, output schema, left and right columns, `left_contig_col_idx`, `has_extra_cols` | struct literal (patch 2) |
@@ -189,10 +198,10 @@ Details that matter:
 - `IntervalJoinExec` has no getters for its algorithm and low-memory mode. The codec writes the
   constants `INTERVAL_JOIN_ALGORITHM` (`Algorithm::Coitrees`) and `INTERVAL_JOIN_LOW_MEMORY`
   (`false`), the values of `BioConfig::default()` that `bio_session_config()` registers in every
-  session. The partition mode is restored exactly as planned (`CollectLeft`, see
-  [section 6.1](#61-overlap)); a node still in `PartitionMode::Auto` would be rejected by
-  `IntervalJoinExec::execute()`. The node's embedded projection is not serialized (the plans here
-  never have one; projections are separate `ProjectionExec` nodes).
+  session. The partition mode is restored exactly as planned: in the overlap template it stays
+  `Auto` - the join is never executed as such; each task rebuilds it in mode `CollectLeft` with a
+  prebuilt build side ([section 6.1](#61-overlap)). The node's embedded projection is not
+  serialized (the plans here never have one; projections are separate `ProjectionExec` nodes).
 - `PlanProperties` (`cache`) is not serialized. The decoder builds the node with a placeholder
   (`placeholder_props`) and immediately calls `recompute_with_children`
   (`replace_children(..., ChildrenPropertiesMode::Recompute)`), which ends in the vendored node's
@@ -217,27 +226,27 @@ With the adaptive planner on, the scheduler plans a job in `TaskManager::submit_
 `create_physical_plan` on the scheduler's bio session. For our table scan that is
 `DistBioProvider::scan`:
 
-1. the vendored provider's `scan()` (or `DistCoverageProvider::scan`) builds the operation's
+1. overlap: `IndexedProbeExec` over the probe input in P equal parts, with the kernel template
+   planned by the vendored provider ([section 6.1](#61-overlap)); the other operations: the
+   vendored provider's `scan()` (or `DistCoverageProvider::scan`) builds the operation's
    physical node over scans of the input files, planned by the provider's private session;
-2. `collect_left_at_planning` rebuilds an `IntervalJoinExec` in `PartitionMode::Auto` as
-   `CollectLeft` ([section 6.1](#61-overlap));
-3. `check_broadcast_fits` rejects a broadcast table too large for the gRPC message limit
-   ([section 5](#5-broadcast-of-the-indexed-table-nearest-coverage)).
+2. `check_broadcast_fits` rejects a broadcast table too large for the gRPC message limit
+   ([section 5](#5-broadcast-of-the-indexed-table-nearest-coverage));
+3. in result mode A, `ResultSinkExec` on top (one row `{rows, checksum}` per partition).
 
 The scheduler session's physical optimizer then enforces the input distributions the nodes
 declare. In DataFusion 55.2 this is the `EnsureRequirements` rule: `MergeExec` and `SubtractExec`
 require `KeyPartitioned` on the chromosome column, so a hash `RepartitionExec` is inserted over
-each input with more than one partition; `IntervalJoinExec` in `CollectLeft` requires
-`SinglePartition` for its left input, so a `CoalescePartitionsExec` is inserted there.
-`NearestExec` and `CountOverlapsExec` declare no requirement. Ballista's adaptive planner
+each input with more than one partition. `IndexedProbeExec`, `NearestExec` and
+`CountOverlapsExec` declare no requirement. Ballista's adaptive planner
 (`DistributedExchangeRule`) turns the hash repartitions and the coalesce into stage boundaries:
 the producing stage ends in a `SortShuffleWriterExec` (hash) or `ShuffleWriterExec`, the
 consuming stage starts with a `ShuffleReaderExec`. A `ShuffleReaderExec` reads the partitions its
 own executor wrote straight from the work directory (`fetch_partition_local`) and fetches the
 others from the executors that wrote them (`fetch_partition_remote`) through their Arrow Flight
 service: by default as an Arrow IPC block transfer, `do_action` with the `IO_BLOCK_TRANSPORT`
-action (`ballista.shuffle.remote_read_prefer_flight` is false). The overlap and merge plans of
-section 6 show both kinds (`local_partitions=2, remote_partitions=2` in the readers' metrics). The
+action (`ballista.shuffle.remote_read_prefer_flight` is false). The merge plan of
+section 6 shows both kinds (`local_partitions=2, remote_partitions=2` in the readers' metrics). The
 final stage's output partitions are fetched by the client with Arrow Flight `do_get`
 (`fetch_partition`).
 
@@ -313,49 +322,49 @@ Stage ids start at 0 (adaptive planner). The metrics of a stage are summed over 
 
 ### 6.1 overlap
 
-`dist_overlap` delegates to the vendored `OverlapProvider`, whose `scan()` runs a SQL join in the
-provider's private bio session; `IntervalJoinPhysicalOptimizationRule` turns it into an
-`IntervalJoinExec` with the COITrees algorithm. The join's first (left, build) input is the
-second table argument: the vendored join query reads `FROM <right table> AS b, <left table> AS a`.
+Overlap runs in ONE stage of P tasks (`src/indexed_probe.rs`, `DistBioProvider::scan_overlap`):
 
 ```text
-=========SuccessfulStage[stage_id=0, partitions=2]=========
-ShuffleWriterExec: partitioning: UnknownPartitioning(2), metrics=[output_rows=1.19 M, ...]
-  DataSourceExec: file_groups={2 groups: [[.../ex-anno/part-...], ...]}, file_type=parquet
-
-=========SuccessfulStage[stage_id=1, partitions=2]=========
-ShuffleWriterExec: partitioning: UnknownPartitioning(2), metrics=[output_rows=273.5 K, ...]
-  ProjectionExec: expr=[contig@3 as chrom_1, ..., contig@0 as chrom_2, ...]
-    IntervalJoinExec: mode=CollectLeft, join_type=Inner, on=[(contig@0, contig@0)],
-        filter=pos_end@3 > pos_start@0 AND pos_start@2 < pos_end@1, alg=Coitrees,
-        metrics=[output_rows=273.5 K, build_input_rows=2.39 M, input_rows=438.7 K, ...]
-      CoalescePartitionsExec, metrics=[output_rows=2.39 M, ...]
-        ShuffleReaderExec: upstream_stage: 0, partitioning: UnknownPartitioning(2)
-      DataSourceExec: file_groups={2 groups: [[.../exons/part-...], ...]}, file_type=parquet
+=========SuccessfulStage[stage_id=0, partitions=3]=========
+ShuffleWriterExec: partitioning: UnknownPartitioning(3), metrics=[output_rows=3, ...]
+  ResultSinkExec: op=overlap, mode=count, metrics=[input_rows=10]
+    IndexedProbeExec: op=overlap, indexed=df2, index=shared, table=df2,
+        metrics=[index_builds=1, index_loads=0, index_rows=7, index_build_time=8.74ms]
+      DataSourceExec: file_groups={3 groups: ...}, file_type=parquet, rows_per_partition=[4, 4, 4]
 ```
 
-Every join task indexes the whole build side: `build_input_rows` summed over the two join tasks is
-2 × 1 194 285. The probe side is split: `input_rows` = 438.7 K is the whole `exons` table, divided
-between the two tasks by file group. There is no hash partitioning of the join (`IntervalJoinExec` would require
-`KeyPartitioned` inputs only in `Partitioned` mode, which is not used).
+**The indexed side.** `BIO_OVERLAP_INDEX_SIDE=smaller` (the default) indexes the input with fewer
+rows (from the Parquet footers; a tie or a CSV input -> df2), `right` always df2, as polars-bio
+does. The other input is the probe: read in P equal parts of rows ([row_range.rs](src/row_range.rs)),
+one part per task. The result columns are always `left_*` = df1, `right_*` = df2.
 
-Why the mode is fixed at planning time. The vendored session removes DataFusion's
-`join_selection` rule (`with_config_rt_bio()`), which would normally resolve `Auto` to
-`Partitioned` or `CollectLeft`, so the optimizer rule leaves the node in `PartitionMode::Auto`. In
-`Auto` both inputs have an unspecified distribution, so `restrict_plan_to_partitions` would narrow
-the build side to the task's partition as well: a mode chosen later, in the codec, would index
-only a slice of the build side in each task and lose pairs without any error.
-`collect_left_at_planning` (`src/dist_provider.rs`) therefore rebuilds the node as `CollectLeft`
-inside `DistBioProvider::scan`, with the same parameters and the same algorithm. `CollectLeft`
-requires `SinglePartition` for the build side; the inserted `CoalescePartitionsExec` keeps the
-whole build side in every task, and with several build-side partitions it becomes a separate stage
-(scan → shuffle). With one build-side partition (the single CSV files of `dist_ops`) the input
-already satisfies `SinglePartition` and the plan has one stage. Ballista's adaptive planner may
-also skip the separate stage for a small scan with exact size statistics
-(`is_inlinable_scan_pipeline`, the `ballista.optimizer.broadcast_join_threshold_bytes` threshold);
-every join task then scans the whole build side itself. The test
-`test_overlap_indexes_the_whole_left_side_in_every_task` checks `build_input_rows` = join tasks ×
-build-side rows on a Parquet test dataset with two partitions.
+**The kernel template.** The scheduler plans the same SQL join as before through the vendored
+`OverlapProvider`, with the indexed input as the join's build side (the provider's join query
+reads `FROM <right table> AS b, <left table> AS a` and builds on `b`). The resulting
+`ProjectionExec` over `IntervalJoinExec` (COITrees) is kept as the node's *template*: the join's
+build input stays the scan of the indexed input, its probe input is replaced by an empty
+stand-in, and when df1 is indexed a projection puts the columns back in the result order and
+names. The template is not a child of the node, so Ballista neither restricts nor schedules it;
+it travels with the node (a few KB: expressions and the file list of the indexed input).
+
+**The index.** In `execute(p)` a task gets the index from the process registry
+(`index_registry.rs`). Index mode `shared` (the default): the first task on the host builds the
+build side from the template's scan with the kernel's own code (`build_prebuilt_build_side`,
+vendor/PATCH.md L2), writes it to `BIO_INDEX_DIR/<query_id>/overlap/index.arrow` under a lock
+file (`index_lock.rs`), and every process maps that file without a copy (`index_file.rs`): one
+build per query. Mode `local`: the first task of every process builds it in memory: one build per
+executor process. Either way the tasks of a process share the index through an `Arc`.
+
+**Probing.** The task rebuilds the template's join with `IntervalJoinExec::try_new_with_build_side`
+(mode `CollectLeft`, the prebuilt build side, its own part of the probe input as the right child)
+and runs it: the unchanged `IntervalJoinStream` of the kernel probes batch by batch.
+
+Metrics of `IndexedProbeExec`, summed over the tasks of the stage: `index_builds` (1 in mode
+shared, one per executor process in mode local), `index_loads` (processes that mapped an index
+another process built), `index_rows` (rows of the indexed input, counted by the building task) and
+`index_build_time`; the building task also logs `index_build_ms=<n> index_rows=<n>
+index_bytes=<n>`. The tests `test_overlap_single_stage_one_build`,
+`test_overlap_local_builds_per_executor` and `test_no_shuffle_of_input_data` check this plan.
 
 ### 6.2 merge
 
