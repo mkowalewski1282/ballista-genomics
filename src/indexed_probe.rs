@@ -492,10 +492,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn task_plan_is_small() {
         let tmp = tempfile::tempdir().unwrap();
-        let df1 = parquet_dir(&tmp.path().join("a"), 40_000, 1);
-        let df2 = parquet_dir(&tmp.path().join("b"), 20_000, 9);
         let cols = Cols("contig".into(), "pos_start".into(), "pos_end".into());
-        for side in [OverlapSide::Smaller, OverlapSide::Right] {
+        let mut sizes = Vec::new();
+        for (scale, side) in [(1, OverlapSide::Smaller), (1, OverlapSide::Right), (10, OverlapSide::Smaller)] {
+            let df1 = parquet_dir(&tmp.path().join(format!("a{scale}")), 4_000 * scale, 1);
+            let df2 = parquet_dir(&tmp.path().join(format!("b{scale}")), 2_000 * scale, 9);
             let mut options = DistOptions::from_lookup(|_| None).unwrap().with_result_mode(ResultMode::Count);
             options.overlap_side = side;
             options.index_dir = tmp.path().join("index");
@@ -517,6 +518,10 @@ mod tests {
                 .try_encode(&mut bytes)
                 .unwrap();
             assert!(bytes.len() < 64 * 1024, "{side:?}: task plan of {} bytes", bytes.len());
+            sizes.push(bytes.len());
         }
+        // Ten times the rows, the same plan (up to the digits of the paths and statistics).
+        let (small, large) = (sizes[0] as f64, sizes[2] as f64);
+        assert!((large - small).abs() / small < 0.05, "{sizes:?}");
     }
 }

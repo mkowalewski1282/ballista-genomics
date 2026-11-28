@@ -56,13 +56,10 @@ where
             // If this future is dropped before the build ends (a cancelled task), the waiters
             // learn it from the error file instead of waiting for the timeout.
             let mut guard = ErrorOnDrop { dir, armed: true };
-            let result = build(building.clone()).await;
+            let result = build(building.clone()).await.and_then(|()| Ok(std::fs::rename(&building, &index)?));
             guard.armed = false;
             match result {
-                Ok(()) => {
-                    std::fs::rename(&building, &index)?;
-                    Ok((index, BuildOutcome::Built))
-                }
+                Ok(()) => Ok((index, BuildOutcome::Built)),
                 Err(e) => {
                     write_error(dir, &e.to_string());
                     let _ = std::fs::remove_file(&building);

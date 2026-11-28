@@ -161,11 +161,12 @@ impl DistOptions {
                 ));
             }
         };
+        // Absolute: the executors and the client's cleanup run in other working directories.
+        let cwd = || std::env::current_dir().map_err(|e| format!("{INDEX_DIR_ENV}: no working directory: {e}"));
         let index_dir = match value(INDEX_DIR_ENV) {
-            Some(dir) => PathBuf::from(dir),
-            None => std::env::current_dir()
-                .map_err(|e| format!("{INDEX_DIR_ENV}: no working directory: {e}"))?
-                .join(DEFAULT_INDEX_SUBDIR),
+            Some(dir) if PathBuf::from(&dir).is_absolute() => PathBuf::from(dir),
+            Some(dir) => cwd()?.join(dir),
+            None => cwd()?.join(DEFAULT_INDEX_SUBDIR),
         };
         Ok(Self {
             query_id: 0,
@@ -258,6 +259,13 @@ mod tests {
         assert_eq!(set.index_mode, IndexMode::Local);
         assert_eq!(set.overlap_side, OverlapSide::Right);
         assert_eq!(set.index_dir, std::path::PathBuf::from("/tmp/idx"));
+    }
+
+    #[test]
+    fn relative_index_dir_is_made_absolute() {
+        // The executors and the client's cleanup resolve the path in other working directories.
+        let options = DistOptions::from_lookup(lookup(&[(INDEX_DIR_ENV, "rel/idx")])).unwrap();
+        assert_eq!(options.index_dir, std::env::current_dir().unwrap().join("rel/idx"));
     }
 
     #[test]

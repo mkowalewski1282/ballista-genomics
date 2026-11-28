@@ -360,6 +360,26 @@ def test_no_shuffle_of_input_data(parquet_dirs, tmp_path):
 
 
 @pytest.mark.skipif(len(os.sched_getaffinity(0)) < 2, reason="needs 2 free CPUs for 2 executors")
+def test_overlap_shared_builds_once_across_executors(parquet_dirs, tmp_path):
+    """Index mode shared on a cluster of 2 executor processes: one task builds the index under
+    the lock file, the other process maps the file it wrote: 1 build, 1 load."""
+    from tests.test_ballista_multiprocess import _start_cluster
+
+    cluster = _start_cluster(tmp_path, [("executor_1", []), ("executor_2", [])])
+    try:
+        left, right = parquet_dirs
+        txt, _ = _client_explain(
+            ["--op", "overlap", "--left", str(left), "--right", str(right)],
+            tmp_path / "overlap_explain.txt",
+            BIO_TARGET_PARTITIONS="4", BIO_INDEX_MODE="shared", BALLISTA_SCHEDULER_URL=cluster.url,
+        )
+    finally:
+        cluster.stop()
+    probe = _probe_line(txt)
+    assert (_metric(probe, "index_builds"), _metric(probe, "index_loads")) == (1, 1), txt
+
+
+@pytest.mark.skipif(len(os.sched_getaffinity(0)) < 2, reason="needs 2 free CPUs for 2 executors")
 def test_overlap_local_builds_per_executor(parquet_dirs, tmp_path):
     """Index mode local on a cluster of 2 executor processes: every executor builds the index
     itself, once (its tasks share it): 2 builds in total."""

@@ -80,9 +80,11 @@ impl DistBioProvider {
         let (indexed, probe) = if swapped { (df1, df2) } else { (df2, df1) };
         let filter_op = if strict { FilterOp::Strict } else { FilterOp::Weak };
         let schema = self.inner.schema();
-        let template =
-            overlap_template(&self.session, state, indexed, probe, cols, filter_op, swapped, &schema).await?;
         let probe_scan = row_range_scan(probe, state.config().target_partitions(), None).await?;
+        let template = overlap_template(
+            &self.session, state, indexed, probe, cols, filter_op, swapped, &schema, &probe_scan.schema(),
+        )
+        .await?;
         Ok(Arc::new(IndexedProbeExec::for_query(
             ProbeOp::Overlap { swapped, strict },
             options,
@@ -296,6 +298,38 @@ async fn overlap_indexes_df1(side: OverlapSide, df1: &TableRef, df2: &TableRef) 
     })
 }
 
+/// A kernel template runs per task on the task's part of the probe input, so it may only
+/// project columns above the kernel, and the kernel's probe input must be the empty stand-in
+/// with exactly the schema of the probe scan (the kernel's expressions refer to its columns by
+/// position). A repartition, coalesce or merge on that path would remix or merge the parts.
+fn check_template(template: &Arc<dyn ExecutionPlan>, probe_schema: &SchemaRef) -> Result<()> {
+    let mut node = template;
+    while node.downcast_ref::<ProjectionExec>().is_some() {
+        node = node.children()[0];
+    }
+    let join = node.downcast_ref::<IntervalJoinExec>().ok_or_else(|| {
+        DataFusionError::Internal(format!("kernel template: {} above the kernel", node.name()))
+    })?;
+    check_probe_path(&join.right, probe_schema)
+}
+
+pub(crate) fn check_probe_path(plan: &Arc<dyn ExecutionPlan>, probe_schema: &SchemaRef) -> Result<()> {
+    if plan.downcast_ref::<EmptyExec>().is_none() {
+        return Err(DataFusionError::Internal(format!(
+            "kernel template: {} between the kernel and the probe input",
+            plan.name()
+        )));
+    }
+    if plan.schema().fields() != probe_schema.fields() {
+        return Err(DataFusionError::Internal(format!(
+            "kernel template: the probe stand-in has schema {:?}, the probe scan {:?}",
+            plan.schema(),
+            probe_schema
+        )));
+    }
+    Ok(())
+}
+
 /// The template of the overlap kernel (see `indexed_probe.rs`): the plan `OverlapProvider`
 /// makes with `indexed` as the build side of the interval join, the probe side replaced by an
 /// empty stand-in, and - when df1 is indexed - a projection that puts the columns back in the
@@ -310,6 +344,7 @@ async fn overlap_template(
     filter_op: FilterOp,
     swapped: bool,
     result_schema: &SchemaRef,
+    probe_schema: &SchemaRef,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let schema_of = |name: &str| {
         let session = Arc::clone(session);
@@ -358,6 +393,7 @@ async fn overlap_template(
     } else {
         template
     };
+    check_template(&template, probe_schema)?;
     if template.schema().fields() != result_schema.fields() {
         return Err(DataFusionError::Internal(format!(
             "overlap template schema {:?} differs from the result schema {:?}",
@@ -419,5 +455,31 @@ impl TableProvider for DistBioProvider {
         let columns = normalized_columns(payload.op(), payload.cols());
         let sink = Arc::new(ResultSinkExec::try_new(plan, payload.op(), mode, columns)?);
         project_columns(sink, projection)
+    }
+}
+
+#[cfg(test)]
+mod template_tests {
+    use super::*;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::physical_expr::Partitioning;
+    use datafusion::physical_plan::repartition::RepartitionExec;
+
+    fn schema(names: &[&str]) -> SchemaRef {
+        Arc::new(Schema::new(names.iter().map(|n| Field::new(*n, DataType::Int32, true)).collect::<Vec<_>>()))
+    }
+
+    #[test]
+    fn template_must_probe_a_stand_in_of_the_probe_schema() {
+        let probe = schema(&["a", "b"]);
+        let ok: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&probe)));
+        check_probe_path(&ok, &probe).unwrap();
+        let other: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema(&["b", "a"])));
+        assert!(check_probe_path(&other, &probe).is_err());
+        // A repartition between the kernel and the probe would remix the task's part.
+        let mixed: Arc<dyn ExecutionPlan> =
+            Arc::new(RepartitionExec::try_new(Arc::clone(&ok), Partitioning::RoundRobinBatch(4)).unwrap());
+        let err = check_probe_path(&mixed, &probe).unwrap_err().to_string();
+        assert!(err.contains("RepartitionExec"), "{err}");
     }
 }

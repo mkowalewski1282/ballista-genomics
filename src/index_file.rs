@@ -246,54 +246,55 @@ fn section_schema(header: &Header) -> SchemaRef {
     )
 }
 
-/// The sections of `data`, in a deterministic order (by contig or key).
-fn sections(data: &IndexData) -> Result<Vec<Section>> {
+/// The sections of `data`, in a deterministic order (by contig or key), handed to `emit` one at
+/// a time - each section's copy is dropped once it is written, so writing never holds a second
+/// copy of the whole index.
+fn write_sections(data: &IndexData, mut emit: impl FnMut(Section) -> Result<()>) -> Result<()> {
     fn sorted<V>(map: &AHashMap<String, V>) -> Vec<(&String, &V)> {
         let mut entries: Vec<_> = map.iter().collect();
         entries.sort_by(|a, b| a.0.cmp(b.0));
         entries
     }
-    let mut out = Vec::new();
     match data {
         IndexData::Overlap(side) => {
             let (trees, batch) = side.parts()?;
             for (key, tree) in trees {
-                out.push(Section::tree("nodes", None, Some(key), tree));
+                emit(Section::tree("nodes", None, Some(key), tree))?;
             }
-            out.push(Section::rows(batch)?);
+            emit(Section::rows(batch)?)?;
         }
         IndexData::Nearest { batch, indexes } => {
             for (contig, index) in sorted(indexes) {
                 let (tree, by_start, prefix_max_end, by_end) = index.parts();
-                out.push(Section::tree("nodes", Some(contig.clone()), None, tree));
-                out.push(Section::array("by_start", contig, by_start));
-                out.push(Section::array("prefix_max_end", contig, prefix_max_end));
-                out.push(Section::array("by_end", contig, by_end));
+                emit(Section::tree("nodes", Some(contig.clone()), None, tree))?;
+                emit(Section::array("by_start", contig, by_start))?;
+                emit(Section::array("prefix_max_end", contig, prefix_max_end))?;
+                emit(Section::array("by_end", contig, by_end))?;
             }
-            out.push(Section::rows(batch)?);
+            emit(Section::rows(batch)?)?;
         }
         IndexData::Coverage(trees) => {
             for (contig, tree) in sorted(trees) {
-                out.push(Section::tree("nodes", Some(contig.clone()), None, tree));
+                emit(Section::tree("nodes", Some(contig.clone()), None, tree))?;
             }
         }
         IndexData::Count(indexes) => {
             for (contig, index) in sorted(indexes) {
                 let (starts, ends) = index.parts();
-                out.push(Section::array("starts", contig, starts));
-                out.push(Section::array("ends", contig, ends));
+                emit(Section::array("starts", contig, starts))?;
+                emit(Section::array("ends", contig, ends))?;
             }
         }
         IndexData::Subtract(index) => {
             for (contig, tree) in sorted(&index.trees) {
-                out.push(Section::tree("nodes", Some(contig.clone()), None, tree));
+                emit(Section::tree("nodes", Some(contig.clone()), None, tree))?;
             }
             for (contig, empty) in sorted(&index.empty) {
-                out.push(Section::array("empty", contig, empty));
+                emit(Section::array("empty", contig, empty))?;
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Writes `data` to `path` (through `<path>.tmp`, renamed into place when complete); returns
@@ -308,9 +309,7 @@ pub(crate) fn write_index_file_with_header(path: &Path, data: &IndexData, header
     {
         let file = BufWriter::new(File::create(&tmp)?);
         let mut writer = FileWriter::try_new_with_options(file, &schema, write_options()?)?;
-        for section in sections(data)? {
-            writer.write(&section.batch(&schema)?)?;
-        }
+        write_sections(data, |section| Ok(writer.write(&section.batch(&schema)?)?))?;
         writer.finish()?;
     }
     std::fs::rename(&tmp, path)?;

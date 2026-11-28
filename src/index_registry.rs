@@ -4,10 +4,11 @@
 //! loads it (mode `shared`) or builds it (mode `local`), the others wait for it and get the same
 //! `Arc`. The registry holds the indexes of one query - the current one. When a task of another
 //! query arrives, the previous query's entries are dropped (their memory is freed once its last
-//! task drops its `Arc`) and its index directory `index_dir/<query_id>` is removed (files that
-//! are still mapped stay readable until unmapped), so memory and disk do not grow from query to
-//! query. The cluster runs one query at a time; tasks of two queries interleaved in one process
-//! would evict each other's index and build it again (correct, but slower).
+//! task drops its `Arc`), so memory does not grow from query to query. The index files are not
+//! removed here: another process may still be building or reading them (queries interleaved
+//! across executors); the client that issued a query removes its directory when the query ends
+//! (`dist_udtf::remove_issued_index_dirs`). Tasks of two queries interleaved in one process
+//! evict each other's in-memory index and load it again (correct, but slower).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -45,7 +46,7 @@ struct State {
 impl IndexRegistry {
     /// The index for `key`, made by `init` in the first task that asks for it; the second
     /// element is true in that task.
-    pub async fn get_or_init<F, Fut>(&self, key: IndexKey, index_dir: &Path, init: F) -> Result<(Arc<IndexData>, bool)>
+    pub async fn get_or_init<F, Fut>(&self, key: IndexKey, _index_dir: &Path, init: F) -> Result<(Arc<IndexData>, bool)>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<IndexData>>,
@@ -53,14 +54,8 @@ impl IndexRegistry {
         let cell = {
             let mut state = self.state.lock().unwrap();
             if state.query_id != Some(key.query_id) {
-                if let Some(previous) = state.query_id.replace(key.query_id) {
-                    state.entries.clear();
-                    match std::fs::remove_dir_all(query_dir(index_dir, previous)) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => tracing::warn!("removing the index of query {previous:032x}: {e}"),
-                    }
-                }
+                state.query_id = Some(key.query_id);
+                state.entries.clear();
             }
             Arc::clone(state.entries.entry(key.kind).or_default())
         };
@@ -152,7 +147,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registry_eviction_removes_index_dir() {
+    async fn registry_eviction_keeps_index_dirs() {
         let registry = IndexRegistry::default();
         let index_dir = tempfile::tempdir().unwrap();
         let old = query_dir(index_dir.path(), 0xAB);
@@ -162,8 +157,9 @@ mod tests {
         registry.get_or_init(key(0xAB), index_dir.path(), || async { Ok(count_index()) }).await.unwrap();
         assert!(old.exists());
         registry.get_or_init(key(0xCD), index_dir.path(), || async { Ok(count_index()) }).await.unwrap();
-        assert!(!old.exists(), "the previous query's index directory is still there");
-        // A query whose directory was never created (index mode local) evicts without error.
-        registry.get_or_init(key(0xEF), index_dir.path(), || async { Ok(count_index()) }).await.unwrap();
+        // The files belong to the client that issued the query (it removes them when the query
+        // ends): another query may still be using them - e.g. building on another executor.
+        assert!(old.join("coverage").join("index.arrow").exists());
+        assert_eq!(registry.len(), 1);
     }
 }

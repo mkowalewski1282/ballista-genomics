@@ -21,8 +21,11 @@
 //! partition 0), so a lookup by partition number would read the wrong range. The extension
 //! survives that restriction (the scheduler clones the files), the codec writes it per file, and
 //! next to it the reader finds a `ParquetRowSelection` - the standard DataFusion hook for reading
-//! a subset of rows (row groups outside the range are skipped; pages too, when the file has a
-//! page index).
+//! a subset of rows. Row groups outside the range are skipped; inside a selected row group
+//! DataFusion 55 decodes whole column chunks and drops the unselected rows (it loads the page
+//! index only for a page-pruning predicate), so a row group split between two parts is read by
+//! both tasks. When P divides a set of equal files (databio-8p: 8 files, P ∈ {1, 2, 4, 8}) the
+//! parts are whole files and nothing is read twice.
 //!
 //! A CSV input (the small test data) keeps the standard CSV scan, split into min(P, files)
 //! groups of whole files.
