@@ -19,6 +19,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing = "0.1"
 datafusion = "=55.2.0"
 datafusion-proto = "55"
+# The `Morselizer` type of the probe scan's file source (row_range.rs): not re-exported by
+# `datafusion`. The same version and no extra features as the copy `datafusion` already builds,
+# so the dependency adds nothing to the build.
+datafusion-datasource = { version = "=55.2.0", default-features = false }
 # Local copy of datafusion-bio-function-ranges v0.25.0 (DataFusion 55.2; polars-bio 0.37 ships
 # v0.24.0 with the same algorithms - a transitional period) with two visibility patches - see
 # vendor/PATCH.md. Needed by the codecs for the physical nodes of the range operations.

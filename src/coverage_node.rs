@@ -31,6 +31,9 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::Expr;
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::projection::ProjectionExpr;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::{
     ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, InputDistributionRequirements,
@@ -41,6 +44,9 @@ use datafusion_bio_function_ranges::{
     build_coitree_from_batches, build_count_index_from_batches, CountOverlapsExec,
     CountOverlapsIndex, CountOverlapsProvider, FilterOp,
 };
+
+use crate::dist_payload::TableRef;
+use crate::row_range::row_range_scan;
 
 /// Builds the vendored node from an explicitly given batch of the left table.
 ///
@@ -199,7 +205,8 @@ pub struct DistCoverageProvider {
     session: Arc<SessionContext>,
     schema: SchemaRef,
     left_table: String,
-    right_table: String,
+    /// The probe side (the targets): read by `row_range_scan` in equal parts of rows.
+    right: TableRef,
     columns_1: (String, String, String),
     columns_2: (String, String, String),
     filter_op: FilterOp,
@@ -217,7 +224,7 @@ impl DistCoverageProvider {
     pub fn new(
         session: Arc<SessionContext>,
         left_table: String,
-        right_table: String,
+        right: TableRef,
         right_table_schema: Schema,
         columns_1: (String, String, String),
         columns_2: (String, String, String),
@@ -229,7 +236,7 @@ impl DistCoverageProvider {
         let schema = CountOverlapsProvider::new(
             Arc::clone(&session),
             left_table.clone(),
-            right_table.clone(),
+            right.name.clone(),
             right_table_schema,
             vec![
                 columns_1.0.clone(),
@@ -250,7 +257,7 @@ impl DistCoverageProvider {
             session,
             schema,
             left_table,
-            right_table,
+            right,
             columns_1,
             columns_2,
             filter_op,
@@ -271,8 +278,8 @@ impl TableProvider for DistCoverageProvider {
 
     async fn scan(
         &self,
-        _state: &dyn Session,
-        _projection: Option<&Vec<usize>>,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -287,18 +294,12 @@ impl TableProvider for DistCoverageProvider {
         let batches = left_df.collect().await?;
         let left_batch = Arc::new(concat_batches(&left_schema, &batches)?);
 
-        // 2. The right side's plan. We DELIBERATELY do not insert the
-        //    RepartitionExec(RoundRobinBatch) that the vendored code inserts: Ballista removes
-        //    every non-hash repartitioning from the distributed plan anyway
-        //    (ballista-scheduler/src/planner.rs), so inserting it here would only make the
-        //    shape of the local and the distributed plan diverge. Parallelism comes from the
-        //    source's partitioning.
-        let right = self
-            .session
-            .table(self.right_table.clone())
-            .await?
-            .create_physical_plan()
-            .await?;
+        // 2. The right (probe) side: P equal parts of rows, one per partition of the session
+        //    (row_range.rs). We DELIBERATELY do not insert the RepartitionExec(RoundRobinBatch)
+        //    that the vendored code inserts: Ballista removes every non-hash repartitioning from
+        //    the distributed plan anyway (ballista-scheduler/src/planner.rs). Parallelism comes
+        //    from the source's partitioning.
+        let right = row_range_scan(&self.right, state.config().target_partitions(), None).await?;
 
         let inner = build_count_overlaps_exec(
             right,
@@ -310,14 +311,29 @@ impl TableProvider for DistCoverageProvider {
             self.coverage,
         )?;
 
-        Ok(Arc::new(DistCoverageExec {
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(DistCoverageExec {
             left_batch,
             columns_1: Arc::new(self.columns_1.clone()),
             columns_2: Arc::new(self.columns_2.clone()),
             filter_op: self.filter_op.clone(),
             coverage: self.coverage,
             inner,
-        }))
+        });
+        // 3. `scan` must return the projected schema: DataFusion plans the columns above the
+        //    scan by their positions in it. Without this, a probe table with columns beyond the
+        //    three interval columns (the CSV test data: `name`) shifted `coverage` to the
+        //    position of `name`. Selecting columns does not copy data.
+        match projection {
+            Some(indices) => {
+                let schema = plan.schema();
+                let exprs = indices.iter().map(|&i| {
+                    let name = schema.field(i).name();
+                    ProjectionExpr::new(Arc::new(Column::new(name, i)), name.clone())
+                });
+                Ok(Arc::new(ProjectionExec::try_new(exprs, plan)?))
+            }
+            None => Ok(plan),
+        }
     }
 }
 

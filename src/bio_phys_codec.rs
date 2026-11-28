@@ -1,5 +1,6 @@
 //! A `PhysicalExtensionCodec` for the range-operation nodes
-//! (`MergeExec`, `SubtractExec`, `NearestExec`, coverage).
+//! (`MergeExec`, `SubtractExec`, `NearestExec`, coverage) and for the probe scan with row
+//! ranges (`DataSourceExec` with `RowRangeParquetSource`, see `row_range.rs`).
 //!
 //! A separate codec, not an extension of `physical_codec.rs`, deliberately: that one is
 //! a VERIFIED artifact (the overlap test depends on it), so
@@ -31,11 +32,18 @@ use datafusion::physical_plan::{
 use datafusion_bio_function_ranges::{
     build_nearest_indexes, FilterOp, MergeExec, NearestExec, SubtractExec,
 };
-use datafusion_proto::physical_plan::{PhysicalExtensionCodec, PhysicalProtoConverterExtension};
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
+use datafusion::datasource::source::DataSourceExec;
+use datafusion_proto::physical_plan::{
+    AsExecutionPlan, DefaultPhysicalExtensionCodec, PhysicalExtensionCodec,
+    PhysicalProtoConverterExtension,
+};
+use datafusion_proto::protobuf::PhysicalPlanNode;
 
 use crate::codec_io::*;
 use crate::coverage_node::{build_count_overlaps_exec, DistCoverageExec};
 use crate::physical_codec::IntervalJoinPhysicalCodec;
+use crate::row_range::{with_row_range, FileRowRange, RowRangeParquetSource};
 
 pub const BIO_PHYS_MAGIC: u32 = 0xD157_0003;
 
@@ -43,6 +51,7 @@ const TAG_MERGE: u8 = 1;
 const TAG_SUBTRACT: u8 = 2;
 const TAG_NEAREST: u8 = 3;
 const TAG_COVERAGE: u8 = 4;
+const TAG_ROW_RANGE_SCAN: u8 = 5;
 
 #[derive(Debug)]
 pub struct BioRangesPhysicalCodec {
@@ -368,6 +377,98 @@ fn decode_merge(
     build_merge_exec(input, schema, columns, min_dist, strict)
 }
 
+/// The probe scan (`row_range.rs`): `datafusion-proto` does not know `RowRangeParquetSource`
+/// and hands the whole `DataSourceExec` to us. The scan is written as the same scan with the
+/// plain `ParquetSource` (serialized by `datafusion-proto` itself, so every reader option is
+/// kept), followed by the planned rows per partition and, for every file in group order, its
+/// row range (`PartitionedFile` extensions are not serialized by `datafusion-proto`).
+fn row_range_scan_parts(node: &Arc<dyn ExecutionPlan>) -> Option<(&FileScanConfig, &RowRangeParquetSource)> {
+    let config = node
+        .downcast_ref::<DataSourceExec>()?
+        .data_source()
+        .downcast_ref::<FileScanConfig>()?;
+    let source = config.file_source().downcast_ref::<RowRangeParquetSource>()?;
+    Some((config, source))
+}
+
+fn encode_row_range_scan(
+    config: &FileScanConfig,
+    source: &RowRangeParquetSource,
+    buf: &mut Vec<u8>,
+) -> Result<()> {
+    write_magic(buf, BIO_PHYS_MAGIC);
+    write_u8(buf, TAG_ROW_RANGE_SCAN);
+    let plain = DataSourceExec::from_data_source(
+        FileScanConfigBuilder::from(config.clone())
+            .with_source(Arc::clone(source.inner()))
+            .build(),
+    );
+    let mut node = Vec::new();
+    PhysicalPlanNode::try_from_physical_plan(plain, &DefaultPhysicalExtensionCodec {})?
+        .try_encode(&mut node)?;
+    write_bytes(buf, &node);
+    write_u32(buf, source.rows_per_partition().len() as u32);
+    for &rows in source.rows_per_partition() {
+        write_u64(buf, rows);
+    }
+    for file in config.file_groups.iter().flat_map(|g| g.iter()) {
+        match file.extensions.get::<FileRowRange>() {
+            Some(range) => {
+                write_bool(buf, true);
+                write_u64(buf, range.first_row);
+                write_u64(buf, range.rows);
+                write_u64(buf, range.file_rows);
+            }
+            None => write_bool(buf, false),
+        }
+    }
+    Ok(())
+}
+
+fn decode_row_range_scan(
+    buf: &[u8],
+    pos: &mut usize,
+    registry: &TaskContext,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let node = PhysicalPlanNode::try_decode(read_bytes(buf, pos)?)?;
+    let plain = node.try_into_physical_plan(registry, &DefaultPhysicalExtensionCodec {})?;
+    let config = plain
+        .downcast_ref::<DataSourceExec>()
+        .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>())
+        .ok_or_else(|| DataFusionError::Internal("row range scan: not a file scan".into()))?
+        .clone();
+    let parts = read_u32(buf, pos)? as usize;
+    let mut rows_per_partition = Vec::with_capacity(parts);
+    for _ in 0..parts {
+        rows_per_partition.push(read_u64(buf, pos)?);
+    }
+    let mut file_groups = Vec::with_capacity(config.file_groups.len());
+    for group in &config.file_groups {
+        let mut files = Vec::with_capacity(group.len());
+        for file in group.iter() {
+            let file = if read_bool(buf, pos)? {
+                let range = FileRowRange {
+                    first_row: read_u64(buf, pos)?,
+                    rows: read_u64(buf, pos)?,
+                    file_rows: read_u64(buf, pos)?,
+                };
+                with_row_range(file.clone(), range)
+            } else {
+                file.clone()
+            };
+            files.push(file);
+        }
+        file_groups.push(FileGroup::new(files));
+    }
+    let source = RowRangeParquetSource::try_new(Arc::clone(config.file_source()), rows_per_partition)?;
+    Ok(DataSourceExec::from_data_source(
+        FileScanConfigBuilder::from(config)
+            .with_source(Arc::new(source))
+            .with_file_groups(file_groups)
+            .build(),
+    ))
+}
+
 impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
     fn try_encode(
         &self,
@@ -386,6 +487,9 @@ impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
         }
         if let Some(c) = node.downcast_ref::<DistCoverageExec>() {
             return encode_coverage(c, buf);
+        }
+        if let Some((config, source)) = row_range_scan_parts(&node) {
+            return encode_row_range_scan(config, source, buf);
         }
         self.inner.try_encode(node, buf, proto_converter)
     }
@@ -407,6 +511,7 @@ impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
             TAG_SUBTRACT => decode_subtract(buf, &mut pos, inputs),
             TAG_NEAREST => decode_nearest(buf, &mut pos, inputs),
             TAG_COVERAGE => decode_coverage(buf, &mut pos, inputs),
+            TAG_ROW_RANGE_SCAN => decode_row_range_scan(buf, &mut pos, registry),
             other => Err(DataFusionError::Internal(format!(
                 "BioRangesPhysicalCodec: unknown operation tag {other}"
             ))),

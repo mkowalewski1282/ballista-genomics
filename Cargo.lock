@@ -662,6 +662,7 @@ dependencies = [
  "crc32fast",
  "datafusion",
  "datafusion-bio-function-ranges",
+ "datafusion-datasource",
  "datafusion-proto",
  "futures",
  "prost",

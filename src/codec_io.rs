@@ -35,6 +35,18 @@ pub fn read_i64(buf: &[u8], pos: &mut usize) -> Result<i64> {
     Ok(i64::from_le_bytes(bytes.try_into().unwrap()))
 }
 
+pub fn write_u64(buf: &mut Vec<u8>, v: u64) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+pub fn read_u64(buf: &[u8], pos: &mut usize) -> Result<u64> {
+    let bytes = buf
+        .get(*pos..*pos + 8)
+        .ok_or_else(|| DataFusionError::Internal("codec_io: truncated buffer (u64)".into()))?;
+    *pos += 8;
+    Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
+}
+
 pub fn write_bool(buf: &mut Vec<u8>, v: bool) {
     buf.push(v as u8);
 }

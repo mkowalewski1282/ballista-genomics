@@ -16,6 +16,7 @@
 //! - `dist_provider`   - `DistBioProvider`: a TableProvider wrapping the vendored provider
 //! - `logical_codec`   - `BioDistLogicalCodec`: provider serialization (client -> scheduler)
 //! - `physical_codec`  - `IntervalJoinPhysicalCodec`: IntervalJoinExec serialization
+//! - `row_range`       - equal split of the probe input into row ranges (`RowRangeParquetSource`)
 //! - `dist_udtf`       - registration of the operations as SQL table functions
 //! - `runner`          - session configuration, SQL, running, proof of distribution
 //! - `scenario`        - a benchmark scenario -> SQL in the normalized schema
@@ -32,6 +33,7 @@ pub mod dist_provider;
 pub mod dist_udtf;
 pub mod logical_codec;
 pub mod physical_codec;
+pub mod row_range;
 pub mod runner;
 pub mod scenario;
 

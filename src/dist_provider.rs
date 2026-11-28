@@ -165,7 +165,7 @@ impl DistBioProvider {
                 Arc::new(DistCoverageProvider::new(
                     Arc::clone(&session),
                     left.name.clone(),
-                    right.name.clone(),
+                    right.clone(),
                     right_schema,
                     lcols.as_tuple(),
                     rcols.as_tuple(),
@@ -186,7 +186,7 @@ impl DistBioProvider {
 /// error was swallowed and the query failed later with a misleading "table not
 /// found". A name that is already registered (the same table twice in one payload) is
 /// skipped.
-async fn register_source(session: &DFSessionContext, t: &TableRef) -> Result<()> {
+pub(crate) async fn register_source(session: &DFSessionContext, t: &TableRef) -> Result<()> {
     if session.table_exist(t.name.as_str())? {
         return Ok(());
     }
