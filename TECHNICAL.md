@@ -4,12 +4,14 @@
 subtract) on Apache Ballista **55.0.0** with DataFusion **55.2.0**. The operations themselves
 come from `datafusion-bio-function-ranges` **v0.25.0**, the algorithm crate polars-bio is built on
 (polars-bio 0.37 uses v0.24.0 with the same interval algorithms; v0.25.0 ports it to
-DataFusion 55). The crate is vendored in `vendor/` with two visibility patches
-(`vendor/PATCH.md`). Neither Ballista nor DataFusion is patched.
+DataFusion 55). The crate is vendored in `vendor/` with visibility patches and four marked logic
+patches, as is `coitrees` 0.4.0 (`vendor/PATCH.md`, [section 9](#9-the-vendored-algorithm-crate)).
+Neither Ballista nor DataFusion is patched.
 
 This document describes how the integration works: the processes and what each of them builds,
-what is serialized where, the broadcast of nearest and coverage, how each operation executes,
-the Ballista settings the plans depend on, and the known limitations. The README has the query
+what is serialized where, why a task plan carries no table, how each operation executes, the
+Ballista settings the plans depend on, the known limitations, how an index is built once per
+query, and where data is copied on its way from the input files to the result. The README has the query
 flow and component diagrams, build instructions and examples.
 
 Contents:
@@ -18,13 +20,15 @@ Contents:
 2. [From SQL to the logical plan](#2-from-sql-to-the-logical-plan)
 3. [Serialization](#3-serialization)
 4. [Physical planning and stages](#4-physical-planning-and-stages)
-5. [Broadcast of the indexed table (nearest, coverage)](#5-broadcast-of-the-indexed-table-nearest-coverage)
+5. [No table in the plan](#5-no-table-in-the-plan)
 6. [Per-operation execution](#6-per-operation-execution)
 7. [Ballista 55 configuration](#7-ballista-55-configuration)
 8. [Known limitations](#8-known-limitations)
 9. [The vendored algorithm crate](#9-the-vendored-algorithm-crate)
 10. [Building](#10-building)
 11. [Reproducing the plans](#11-reproducing-the-plans)
+12. [Index once](#index-once)
+13. [Copy audit](#copy-audit)
 
 ## 1. Processes and session state
 
@@ -222,27 +226,28 @@ With the adaptive planner on, the scheduler plans a job in `TaskManager::submit_
 `create_physical_plan` on the scheduler's bio session. For our table scan that is
 `DistBioProvider::scan`:
 
-1. overlap: `IndexedProbeExec` over the probe input in P equal parts, with the kernel template
-   planned by the vendored provider ([section 6.1](#61-overlap)); merge and subtract: the
-   vendored provider's `scan()` builds the operation's physical node over scans of the input
-   files, planned by the provider's private session (nearest and coverage: `IndexedProbeExec`
-   as overlap, sections 6.4-6.5);
+1. overlap, nearest, coverage and subtract: `IndexedProbeExec` over the probe input in P equal
+   row ranges (`src/row_range.rs`), with the indexed input and, for overlap, the kernel template
+   planned by the vendored provider ([section 6.1](#61-overlap), sections 6.3-6.5); merge:
+   `PartialMergeExec` over the input in P equal row ranges, then `SortPreservingMergeExec` and
+   `FinalMergeExec` ([section 6.2](#62-merge));
 2. in result mode A, `ResultSinkExec` on top (one row `{rows, checksum}` per partition).
 
 The scheduler session's physical optimizer then enforces the input distributions the nodes
-declare. In DataFusion 55.2 this is the `EnsureRequirements` rule: `MergeExec` and `SubtractExec`
-require `KeyPartitioned` on the chromosome column, so a hash `RepartitionExec` is inserted over
-each input with more than one partition. `IndexedProbeExec`, `NearestExec` and
-`CountOverlapsExec` declare no requirement. Ballista's adaptive planner
-(`DistributedExchangeRule`) turns the hash repartitions and the coalesce into stage boundaries:
-the producing stage ends in a `SortShuffleWriterExec` (hash) or `ShuffleWriterExec`, the
-consuming stage starts with a `ShuffleReaderExec`. A `ShuffleReaderExec` reads the partitions its
+declare (in DataFusion 55.2 the `EnsureRequirements` rule). None of the nodes in these plans
+requires a hash distribution, so no hash `RepartitionExec` is inserted: the vendored `MergeExec`
+and `SubtractExec`, which require `KeyPartitioned` on the chromosome, are not in the plan
+(`PartialMergeExec` builds `MergeExec` inside `execute`, subtract streams over the index), and
+`FinalMergeExec` requires `SinglePartition` with its input sorted. Ballista's adaptive planner
+(`DistributedExchangeRule`) turns the remaining exchanges - the merge of sorted partitions in
+front of `FinalMergeExec` and of the sorted results of `dist_ops` - into stage boundaries: the
+producing stage ends in a `ShuffleWriterExec`, the consuming stage starts with a shuffle reader
+(`RangeShuffleReaderExec` for sorted input). A `ShuffleReaderExec` reads the partitions its
 own executor wrote straight from the work directory (`fetch_partition_local`) and fetches the
 others from the executors that wrote them (`fetch_partition_remote`) through their Arrow Flight
 service: by default as an Arrow IPC block transfer, `do_action` with the `IO_BLOCK_TRANSPORT`
-action (`ballista.shuffle.remote_read_prefer_flight` is false). The merge plan of
-section 6 shows both kinds (`local_partitions=2, remote_partitions=2` in the readers' metrics). The
-final stage's output partitions are fetched by the client with Arrow Flight `do_get`
+action (`ballista.shuffle.remote_read_prefer_flight` is false).
+The final stage's output partitions are fetched by the client with Arrow Flight `do_get`
 (`fetch_partition`).
 
 A stage has one task per input partition (`ballista.scheduler.max_partitions_per_task`, section 7).
@@ -250,7 +255,10 @@ Before sending a task, Ballista 55 narrows the leaves of its plan to the task's 
 (`restrict_plan_to_partitions` in `ballista-scheduler/src/state/task_builder.rs`): a file scan
 keeps only the task's file group, a shuffle reader only the task's partition. Leaves below a node
 that collapses its input (`CoalescePartitionsExec`, `SortPreservingMergeExec`, an input that
-requires `SinglePartition`) keep the full upstream. This is what the overlap strategy relies on.
+requires `SinglePartition`) keep the full upstream. The probe scans carry their row range per
+file (`FileRowRange`), so a narrowed file group keeps each file's range. The indexed input is not
+a child of `IndexedProbeExec` (it is planned inside the node and executed only by the task that
+builds the index), so it is not narrowed: the index always covers the whole indexed input.
 
 ## 5. No table in the plan
 
@@ -317,20 +325,28 @@ index_bytes=<n>`. The tests `test_overlap_single_stage_one_build`,
 
 ### 6.2 merge
 
-`dist_merge` delegates to `MergeProvider`, whose `scan()` builds a `MergeExec` over the scan.
-`MergeExec` requires `KeyPartitioned` on the chromosome, so the scan is hash-partitioned and every
-chromosome is merged in one task:
+Merge runs in two phases without a shuffle of its input (`src/two_phase_merge.rs`). Phase 1:
+`PartialMergeExec`, one task per equal row range of the input, builds the vendored `MergeExec`
+over its part inside `execute` (in the plan, its `KeyPartitioned` requirement would force a hash
+shuffle by chromosome) and emits the merged intervals of the part sorted by chromosome and
+start. Phase 2: `FinalMergeExec`, one task, reads the sorted partial results through
+`SortPreservingMergeExec` and glues the intervals that meet at the seams between the parts with
+the kernel's condition (`start < end + min_dist`, `<=` when not strict), adding up their
+`n_intervals`. For `min_dist >= 0` (a negative value is a planning error, `dist_udtf.rs`) this
+equals merging the whole input in one pass. Only the partial results are exchanged. `dist_ops
+merge` on the CSV data in `data/`, `BIO_TARGET_PARTITIONS=2`:
 
 ```text
 =========SuccessfulStage[stage_id=0, partitions=2]=========
-SortShuffleWriterExec: partitioning=Hash([contig@0], 2), metrics=[output_rows=1.19 M, ...]
-  DataSourceExec: file_groups={2 groups: [[.../ex-anno/part-...], ...]}, file_type=parquet
+ShuffleWriterExec: partitioning: UnknownPartitioning(2), metrics=[output_rows=5, ...]
+  PartialMergeExec: min_dist=0, strict=true
+    DataSourceExec: file_groups={2 groups: [[.../data/parts_a/a_part1.csv], ...]}, ...
 
-=========SuccessfulStage[stage_id=1, partitions=2]=========
-ShuffleWriterExec: partitioning: UnknownPartitioning(2), metrics=[output_rows=308.9 K, ...]
-  ProjectionExec: expr=[contig@0 as chrom, pos_start@1 as start, pos_end@2 as end, n_intervals@3 as n_intervals]
-    MergeExec: min_dist=0, strict=true
-      ShuffleReaderExec: upstream_stage: 0, partitioning: Hash([contig@0], 2)
+=========SuccessfulStage[stage_id=1, partitions=1]=========
+ShuffleWriterExec: partitioning: UnknownPartitioning(1), metrics=[output_rows=4, ...]
+  FinalMergeExec: min_dist=0, strict=true
+    SortPreservingMergeExec: [chrom@0 ASC, start@1 ASC], metrics=[output_rows=5, ...]
+      RangeShuffleReaderExec: upstream_stage: 0, partitions: 2, ordering: chrom@0 ASC, start@1 ASC, ...
 ```
 
 ### 6.3 subtract
@@ -369,7 +385,7 @@ One stage of the indexed probe: df2 is indexed - only its interval columns, as C
 The `dist_ops` queries end with `ORDER BY`. Each partition is sorted in the operation's stage
 (`SortExec ... preserve_partitioning=[true]`), and a final single-partition stage merges them
 (`SortPreservingMergeExec` ← `RangeShuffleReaderExec`). On the CSV data in `data/`, with
-`BIO_TARGET_PARTITIONS=2`, the stage counts are: overlap 1, merge 3, subtract 4, nearest 2,
+`BIO_TARGET_PARTITIONS=2`, the stage counts are: overlap 1, merge 2, subtract 2, nearest 2,
 coverage 2.
 
 ## 7. Ballista 55 configuration
@@ -377,7 +393,8 @@ coverage 2.
 The settings below are set explicitly (`src/cluster.rs`, `src/bin/ballista_node.rs`) because the
 plan shapes and the work distribution described above depend on them and their Ballista defaults
 differ. `bench_client --version-info` prints the values read from the cluster configuration;
-`test_aqe_setting_is_explicit` and `test_scheduling_settings_are_explicit`
+`test_aqe_setting_is_explicit`, `test_scheduling_settings_are_explicit`,
+`test_aqe_partition_coalescing_is_off` and `test_shuffle_codec_is_none`
 (`tests/test_ballista_distribution_evidence.py`) compare them with the declarations below.
 
 - `ballista.planner.adaptive.enabled` = `true` — the adaptive query planner (AQE) is on (also the
@@ -385,6 +402,15 @@ differ. `bench_client --version-info` prints the values read from the cluster co
   silently). With AQE stages are numbered from 0 and the final ordered merge reads through
   `RangeShuffleReaderExec`; the strategies of section 6 are the same with the static planner
   (stages numbered from 1, `ShuffleReaderExec` in the final merge).
+- `ballista.planner.coalesce.enabled` = `false` — the AQE rule that coalesces small shuffle
+  partitions stays off (also the Ballista 55 default): the stage boundaries and partition counts
+  of section 6 (the two-phase merge, the one-stage indexed operations) are part of their design.
+- `ballista.shuffle.compression.codec` = `none` — the shuffle writer does not compress (LZ4 by
+  default). The only exchanges left are the rows of result mode A (one per task), the partial
+  results of merge and the results of mode `full`; on one host compressing them costs CPU and
+  saves no transfer. Ballista's Flight `do_get`, through which the client fetches the final
+  results, re-encodes them with LZ4 on its own (`ballista-executor` `flight_service.rs`, not
+  configurable); the block transfer between executors sends the files as written.
 - `ballista.scheduler.max_partitions_per_task` = `1` — one input partition per task. The default
   (0, no limit) packs as many partitions into one task as the executor has free slots, so with
   two slots a two-partition stage ran as a single task on a single executor. With 1, a stage with
@@ -411,43 +437,36 @@ differ. `bench_client --version-info` prints the values read from the cluster co
   (`work_dir/job_id/stage_id/...`); the multi-process tests read them to see which executor
   computed which stage. Long-running clusters need their work directories cleaned by hand.
 - The gRPC message limit of 512 MiB on the client, the scheduler and the executors
-  (`BALLISTA_GRPC_MAX_MESSAGE_BYTES`, [section 5](#5-broadcast-of-the-indexed-table-nearest-coverage)).
+  (`BALLISTA_GRPC_MAX_MESSAGE_BYTES`). Task plans carry no data (a few KB,
+  [section 5](#5-no-table-in-the-plan)); the limit is kept so that all processes agree on it.
 - `target_partitions` = `BIO_TARGET_PARTITIONS` (an integer ≥ 2, default 4) in every session of
   every process, including the providers' private sessions.
 
 ## 8. Known limitations
 
-- **Standalone mode and the broadcast.** In standalone mode the in-process executor pulls its
-  tasks through a scheduler client created by `SessionContext::standalone_with_state` with
-  `SchedulerGrpcClient::connect`, that is with tonic's default 4 MiB decoding limit, which this
-  crate cannot change. A poll response with nearest or coverage tasks on real data is larger (the
-  broadcast of `exons` alone is 10.5 MB), the executor retries forever, and the query hangs instead
-  of failing. Observed on pair 1-2 with Ballista 55. Overlap, merge and subtract work in standalone
-  mode; for nearest and coverage on real data use a cluster of separate processes.
-- **A message over an executor's limit hangs the query.** When a `launch_multi_task` message
-  exceeds the executor's decoding limit, Ballista 55 in push mode does not fail the query: the
-  scheduler logs "Failed to launch new task ... decoded message length too large", removes the
-  executor, retries after about 60 s, and the client waits until its own timeout. Observed with
-  executors limited to 16 MiB and a 21 113 832 B message (nearest on pair 1-2, two slots per
-  executor). The broadcast guard prevents this only when every process uses the same
-  `BALLISTA_GRPC_MAX_MESSAGE_BYTES` and every executor has at most two task slots
-  (`MESSAGE_SIZE_MARGIN` = 2 copies of the table per message, [section 5](#5-broadcast-of-the-indexed-table-nearest-coverage));
-  with more slots a broadcast table larger than limit / slots but smaller than limit / 2 passes the
-  guard and still hangs the query.
-- **Overlap indexes the whole build side in every task.** The join has no hash-partitioned
-  parallelism: its parallelism comes from the probe side's partitions, and every join task
-  fetches and indexes the whole build side ([section 6.1](#61-overlap)). Memory and index-building
-  time per task grow with the build side, not with the number of tasks.
-- **The broadcast table goes to every task.** Nearest and coverage send their indexed table once
-  per task (one copy per task in the scheduler's messages and in executor memory), and the
-  scheduler materializes it while planning; `NearestProvider::scan` also builds the nearest index
-  once in the scheduler. The table must fit, with the margin, in the gRPC message limit.
-- **`target_partitions` ≥ 2.** With 1 partition per scan DataFusion inserts no hash
-  repartitioning (it is needed only for inputs with more than one partition), so merge and
-  subtract would run in one stage on one executor and the query would be correct but not
-  distributed. `ballista_node` and `bench_client` reject `BIO_TARGET_PARTITIONS` < 2 at start-up
-  with exit code 2; `dist_ops` and `ballista_genomics` stop with a panic in `bio_session_config`
-  (exit code 101). A different value in different processes breaks the distribution silently.
+- **The whole index in every executor.** Every task probes the index of the whole indexed input.
+  In mode `shared` all executors map the same file (one copy in the page cache, shared by the
+  processes); in mode `local` every executor process builds and holds its own copy. The index
+  must fit in memory - in mode `local` once per executor.
+- **Mode `shared` needs one host.** The lock protocol relies on an atomic `create_new` and
+  `rename` in a local file system ([Index once](#index-once)).
+- **A killed builder.** A builder process killed before it writes the index or the error file
+  leaves only the lock; the tasks waiting for it fail after `DEFAULT_INDEX_WAIT` (600 s) instead
+  of at once (`src/index_lock.rs`).
+- **Index directories of a dead client.** The client that issued a query removes its index
+  directory when the query ends (`remove_issued_index_dirs`); a client that dies leaves
+  `BIO_INDEX_DIR/<query id>` behind.
+- **Row ranges decode whole row groups.** DataFusion 55 applies a Parquet row selection after
+  decoding a row group (no page skipping), so a part that starts or ends inside a row group
+  decodes the whole group and drops the rows outside its range. When the number of parts divides
+  the number of equally sized files, every part is a set of whole files and nothing is decoded
+  twice.
+- **`target_partitions` ≥ 2.** `ballista_node` and `bench_client` reject
+  `BIO_TARGET_PARTITIONS` < 2 at start-up with exit code 2; `dist_ops` and `ballista_genomics`
+  stop with a panic in `bio_session_config` (exit code 101). The check comes from the plans with
+  a hash shuffle by chromosome, which ran in one stage at 1 partition; the plans here have no
+  hash shuffle and would be correct at 1, but the check and the benchmark's mapping (parallelism
+  1 runs one executor with 2 partitions) are kept. All processes get the same value.
 - **Shared file system.** The logical payload carries the input paths as given; the client and
   the scheduler resolve them in their working directories when they register the tables, and the
   physical plan carries absolute file paths that every executor opens itself. All processes must
@@ -544,5 +563,84 @@ export BALLISTA_SCHEDULER_URL=df://localhost:50050
 
 `dist_ops <operation>` writes the plan of its CSV query to `output/dist_<operation>_explain.txt`
 (or to `$DIST_OUTPUT_DIR`); `tests/test_ballista_distribution_evidence.py` parses these files.
-With `RUST_LOG=info` the executors log every received broadcast payload
-(`broadcast payload decoded: N bytes`) and every task they run.
+With `RUST_LOG=info` the executors log every task they run and every index they build
+(`index_build_ms=... index_rows=... index_bytes=...`).
+
+## Index once
+
+Overlap, nearest, coverage and subtract run in one stage of P tasks (`IndexedProbeExec`,
+`src/indexed_probe.rs`). Every task streams its equal row range of the probe input through the
+unchanged kernel of the vendored crate against an index of the whole other input; the index is
+built once per query, not once per task. The options travel with the query in its payload
+(`DistQuery`, `src/dist_options.rs`), so the scheduler and every executor act on the client's
+values:
+
+| variable | values | default | meaning |
+|---|---|---|---|
+| `BIO_INDEX_MODE` | `shared`, `local` | `shared` | `shared`: one task of the query builds the index into a file, every executor maps it; `local`: the first task in each executor process builds the index in memory |
+| `BIO_OVERLAP_INDEX_SIDE` | `smaller`, `right` | `smaller` | overlap indexes the input with fewer rows (Parquet footers) or always df2, as polars-bio does; nearest and coverage index df2, subtract indexes df2 and streams df1 |
+| `BIO_INDEX_DIR` | a directory every cluster process sees | `<cwd>/.bio_index` | index files of mode `shared`, one subdirectory per query |
+
+**Mode `shared`.** Every task that needs the index calls `build_or_wait`
+(`src/index_lock.rs`) on `BIO_INDEX_DIR/<query id>/<kind>`:
+
+1. `index.arrow` exists → it is loaded;
+2. otherwise the task tries to create `index.lock` with `create_new`; the one that succeeds builds
+   the index into `index.arrow.building` and renames it to `index.arrow`, or writes the error to
+   `index.error` (also when the task is cancelled before it finishes);
+3. the others poll for `index.arrow` or `index.error`, at most `DEFAULT_INDEX_WAIT` (600 s).
+
+`create_new` and `rename` are atomic in a local file system, so the protocol holds for the
+processes of one host. Several hosts would need an atomic create on shared storage (for example a
+conditional write to object storage); that is not supported. The file is Arrow IPC with one
+section per tree or array (`src/index_file.rs`: header `BGIDX001` version 1 with the index kind,
+the COITree variant and its node size; buffers aligned to 64 bytes). It is loaded with `mmap`
+and used where it lies: the COITree nodes and the index arrays are borrowed from the mapping
+(`COITree::from_borrowed`, `SliceStorage::borrow`), and the rows of the indexed input are decoded
+from it by `StreamDecoder` with `require_alignment`, so their arrays point into the mapping too.
+
+**Mode `local`.** No file and no lock: the first task of the query in each executor process
+builds the index from the whole indexed input, the other tasks of that process wait for it.
+
+**Per-process registry.** In both modes the tasks of one executor process share one index per
+kind through `src/index_registry.rs` (a `OnceCell` per kind of the current query). When a task of
+another query arrives, the entries of the previous query are dropped; its memory is freed when
+its last task ends. Index files are never removed by an executor: the client that issued the
+query removes its directory when the query ends (`dist_udtf::remove_issued_index_dirs`).
+
+**What is logged and measured.** The task that builds an index logs
+`index_build_ms=... index_rows=... index_bytes=...` (in mode `shared` the time includes writing
+and mapping the file) and adds to the node's metrics `index_builds`, `index_loads`, `index_rows`
+and `index_build_time`, visible in `EXPLAIN ANALYZE`.
+
+## Copy audit
+
+Every hop of the data from the input files to the result, for the nodes of this crate
+(`ResultSinkExec`, `IndexedProbeExec`, `PartialMergeExec`, `FinalMergeExec`) and the kernels
+they run. "No" means the batches or buffers are passed by reference (`Arc`) or borrowed from a
+mapping; "yes" names the copy and why it is needed. Paths under `vendor/` are abbreviated:
+`ranges/` = `vendor/datafusion-bio-function-ranges/src/`.
+
+| hop | where (file:line) | copy | why |
+|---|---|---|---|
+| Parquet file → probe batches (`IndexedProbeExec`, `PartialMergeExec` input) | `src/row_range.rs` (`RowRangeParquetSource`) | no (decode) | Parquet pages are decoded into Arrow arrays once; a row group that a part's range cuts is decoded whole ([section 8](#8-known-limitations)) |
+| probe batches → kernel | `src/indexed_probe.rs:512`, `:517`, `:555` | no | the kernel's child is the task's probe scan; batches are passed as `Arc`s |
+| indexed input → overlap index (build) | `ranges/physical_planner/joins/interval_join.rs:902` | yes | `build_left_data` concatenates the indexed input into one batch and builds the COITrees from it, as polars-bio does; once per query (`shared`) or per executor (`local`) |
+| indexed input → nearest index (build) | `src/indexed_probe.rs:344`, `:321` | yes | one batch of the indexed input (`concat_batches`) and the sorted per-chromosome arrays of `build_nearest_indexes` |
+| indexed input → coverage, count, subtract index (build) | `src/indexed_probe.rs:327`, `:335` | yes | `build_coitree_from_batches` copies the intervals into COITree nodes |
+| index → index file (write, mode `shared`) | `src/index_file.rs:178`, `:188`, `:203` | yes | `node_bytes` and `plain_bytes` copy the nodes and arrays into the IPC buffers, the rows are IPC-encoded; written one section at a time, once per query |
+| index file → index (load, mode `shared`) | `src/index_file.rs:334`, `:414`, `:417`, `:428` | no | `mmap` wrapped in one `Buffer` (`from_custom_allocation`); trees, arrays and rows borrowed from it |
+| index → tasks of one process | `src/index_registry.rs:69`, `src/indexed_probe.rs:524` | no | one `Arc<IndexData>` per kind; `RecordBatch::clone` clones `Arc`s |
+| nearest: indexed start/end → kernel | `ranges/nearest.rs:291` | yes | `get_nearest_stream` copies the start and end columns of the indexed batch into `Vec<i32>` once per task (for distances); not per probe batch |
+| overlap result columns | `ranges/physical_planner/joins/interval_join.rs:1628`, `:1631` | yes | `take` of the matching rows of both sides: the result rows are new |
+| nearest result columns | `ranges/nearest.rs:456`, `:463` | yes | `take` of the indexed and the probe rows |
+| coverage result columns | `ranges/interval_tree.rs:281` | no (probe columns) | the probe columns are reused, only the count column is new |
+| subtract: probe coordinates | `src/streaming_subtract.rs:60` | no | `cast` to the type a column already has returns its buffers |
+| subtract result columns | `src/streaming_subtract.rs:126` | yes | the pieces of df1 rows are new rows: new start/end, `take` of the other columns |
+| merge phase 1: part → merged intervals (`PartialMergeExec`) | `src/two_phase_merge.rs:182`, `ranges/grouped_stream.rs:94` | yes | the kernel collects the part's coordinates per chromosome and sorts them; the merged intervals are new rows |
+| merge: partial results → phase 2 | `src/two_phase_merge.rs:63` | yes (shuffle) | the partial results cross tasks: shuffle file (Arrow IPC, uncompressed) and `SortPreservingMergeExec`; the only data merge exchanges |
+| merge phase 2: glue (`FinalMergeExec`) | `src/two_phase_merge.rs:256` | yes | the glued intervals are new rows (merge's result) |
+| result → sink (`ResultSinkExec`, mode A) | `src/result_sink.rs:105`, `:234` | no | key columns selected by `Arc`; the checksum reads them in place |
+| sink → client (mode A) | Ballista shuffle writer, Flight `do_get` | yes (one row per task) | `{rows, checksum}` of each task: 16 bytes per task cross processes |
+| result → client (mode `full`) | Ballista shuffle writer, Flight `do_get` | yes | every result row crosses processes (IPC file, then `do_get` with LZ4, [section 7](#7-ballista-55-configuration)) |
+| task plan → executor | `src/indexed_probe.rs` (`task_plan_is_small`) | no data | the plan carries paths, schemas, row ranges and the kernel template, about 7 KB ([section 5](#5-no-table-in-the-plan)) |

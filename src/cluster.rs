@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use ballista_core::config::{
     BALLISTA_COALESCE_ENABLED, BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK,
-    BALLISTA_SCHEDULER_SHARE_FILE_STATISTICS_CACHE,
+    BALLISTA_SCHEDULER_SHARE_FILE_STATISTICS_CACHE, BALLISTA_SHUFFLE_COMPRESSION_CODEC,
 };
 use ballista_core::extension::SessionConfigExt;
 use datafusion::error::Result;
@@ -65,6 +65,13 @@ pub const SHARE_FILE_STATISTICS_CACHE: bool = false;
 /// operations).
 pub const COALESCE_PARTITIONS: bool = false;
 
+/// The shuffle writer does not compress (`ballista.shuffle.compression.codec`, LZ4 by default):
+/// the only exchanges left are the rows of result mode A and the partial results of merge, and
+/// compressing them costs CPU for no transfer saving on one host. (Ballista's Flight `do_get`,
+/// through which the client fetches the final results, still re-encodes them with LZ4 on its own
+/// - not configurable; the block transfer between executors sends the files as written.)
+pub const SHUFFLE_COMPRESSION_CODEC: &str = "none";
+
 /// `bio_session_config()` with both codecs registered, the client's gRPC message size limit
 /// (`ballista.client.grpc_max_message_size`) and explicit Ballista 55 settings (AQE, partitions
 /// per task, shared file-statistics cache). This configuration goes to the client and, through
@@ -90,6 +97,7 @@ pub fn bio_ballista_config() -> SessionConfig {
         .set_usize(BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK, MAX_PARTITIONS_PER_TASK)
         .set_bool(BALLISTA_SCHEDULER_SHARE_FILE_STATISTICS_CACHE, SHARE_FILE_STATISTICS_CACHE)
         .set_bool(BALLISTA_COALESCE_ENABLED, COALESCE_PARTITIONS)
+        .set_str(BALLISTA_SHUFFLE_COMPRESSION_CODEC, SHUFFLE_COMPRESSION_CODEC)
 }
 
 /// The bio session state for the given configuration. The scheduler MUST plan on such a

@@ -44,15 +44,18 @@ pub fn scheduler_url() -> Option<String> {
 /// The target number of partitions (`target_partitions`) for ALL sessions - the client,
 /// scheduler, executors and the providers' internal sessions. For parallelism P the benchmark
 /// orchestrator sets it to `max(P, 2)` (one executor per CPU with one slot each; values below 2
-/// are rejected because DataFusion skips hash repartitioning at 1 partition) in the environment
+/// are rejected, see `target_partitions`) in the environment
 /// of every cluster process and of the client - a mismatch between processes would silently
 /// break the distribution (see `bio_session_config`). Unset or empty -> 4 (the value used
 /// before it became configurable).
 pub const TARGET_PARTITIONS_ENV: &str = "BIO_TARGET_PARTITIONS";
 pub const DEFAULT_TARGET_PARTITIONS: usize = 4;
 
-/// The value of `BIO_TARGET_PARTITIONS`: an integer >= 2 (at 1 DataFusion does not insert
-/// hash repartitioning - see `bio_session_config`). The binaries validate it at start-up.
+/// The value of `BIO_TARGET_PARTITIONS`: an integer >= 2. The binaries validate it at start-up.
+/// The bound comes from plans with a hash shuffle by chromosome, which DataFusion does not insert
+/// at 1 partition (so they ran in one stage). The plans of the operations no longer shuffle by
+/// chromosome (equal row ranges, `row_range.rs`) and would be correct at 1; the bound is kept so
+/// that the binaries and the benchmark's `max(P, 2)` mapping stay as they are.
 pub fn target_partitions() -> std::result::Result<usize, String> {
     match std::env::var(TARGET_PARTITIONS_ENV) {
         Ok(v) if !v.is_empty() => v
@@ -128,13 +131,7 @@ pub async fn connect_with_options(options: DistOptions) -> Result<DFSessionConte
 /// later bases the decision whether to insert a shuffle.
 /// A mismatch between these configurations silently broke the distribution.
 ///
-/// `target_partitions >= 2` is REQUIRED, not cosmetic: with
-/// `target_partitions == 1` DataFusion does not insert hash repartitioning at all
-/// (`ensure_requirements/enforce_distribution.rs`, `ensure_distribution`: a single-partition
-/// input already satisfies a hash requirement and `target_partitions > child_partitions` is
-/// false, so no `RepartitionExec` is added), so the query would compute correctly but in ONE
-/// stage - and the claim of distribution would be empty. There is no visible symptom;
-/// it is detectable only through `EXPLAIN ANALYZE`. Value: `BIO_TARGET_PARTITIONS` (4 by default).
+/// `target_partitions >= 2`: see `target_partitions`.
 ///
 /// We register `BioConfig::default()` explicitly, even though `new_with_bio()` does not
 /// require it - so that `interval_join_algorithm = Coitrees` and
@@ -263,7 +260,7 @@ pub async fn run(op: DistOp) -> Result<()> {
     for batch in &result {
         println!(
             "{}",
-            datafusion::arrow::util::pretty::pretty_format_batches(&[batch.clone()])?
+            datafusion::arrow::util::pretty::pretty_format_batches(std::slice::from_ref(batch))?
         );
     }
     println!("============================================================");

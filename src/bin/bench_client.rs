@@ -306,16 +306,24 @@ async fn explain(scenario: &Scenario, file: &str, options: DistOptions) -> Resul
 fn version_info() -> String {
     let config = bio_ballista_config();
     let ballista = config.ballista_config();
+    let codec = match ballista.shuffle_compression_codec() {
+        Ok(None) => "none".to_string(),
+        Ok(Some(codec)) => format!("{codec:?}").to_lowercase(),
+        Err(e) => format!("invalid: {e}"),
+    };
     format!(
         "{{\"ballista\": \"{}\", \"datafusion\": \"{}\", \"adaptive_query_planner\": {}, \
          \"max_partitions_per_task\": {}, \"share_file_statistics_cache\": {}, \
-         \"grpc_client_max_message_size\": {}}}",
+         \"grpc_client_max_message_size\": {}, \"coalesce_enabled\": {}, \
+         \"shuffle_compression_codec\": \"{}\"}}",
         ballista_core::BALLISTA_VERSION,
         datafusion::DATAFUSION_VERSION,
         config.ballista_adaptive_query_planner_enabled(),
         ballista.max_partitions_per_task(),
         ballista.share_file_statistics_cache(),
         config.ballista_grpc_client_max_message_size(),
+        ballista.coalesce_enabled(),
+        codec,
     )
 }
 

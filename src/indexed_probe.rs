@@ -354,9 +354,9 @@ fn indexed_rows(data: &IndexData) -> usize {
     match data {
         IndexData::Overlap(side) => side.num_rows(),
         IndexData::Nearest { batch, .. } => batch.num_rows(),
-        IndexData::Coverage(trees) => trees.values().map(|t| coitrees::IntervalTree::len(t)).sum(),
+        IndexData::Coverage(trees) => trees.values().map(coitrees::IntervalTree::len).sum(),
         IndexData::Count(indexes) => indexes.values().map(|i| i.parts().0.len()).sum(),
-        IndexData::Subtract(index) => index.trees.values().map(|t| coitrees::IntervalTree::len(t)).sum(),
+        IndexData::Subtract(index) => index.trees.values().map(coitrees::IntervalTree::len).sum(),
     }
 }
 

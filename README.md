@@ -5,41 +5,48 @@ The five genomic interval operations of [polars-bio](https://github.com/biodatag
 [Apache Ballista](https://github.com/apache/datafusion-ballista) 55, computed by the same
 algorithm crate polars-bio is built on,
 [`datafusion-bio-function-ranges`](https://github.com/biodatageeks/datafusion-bio-functions).
-Ballista and DataFusion are used as released; the algorithm crate is vendored with two
-visibility-only patches.
+Ballista and DataFusion are used as released; the algorithm crate and `coitrees` are vendored
+with visibility patches and four marked logic patches
+([`vendor/PATCH.md`](vendor/PATCH.md), section "LOGIC PATCHES (not visibility-only)").
 
-The full technical description (codecs, broadcast, per-operation execution, Ballista settings,
-known limitations) is in [TECHNICAL.md](TECHNICAL.md).
+The full technical description (codecs, the index built once per query, per-operation
+execution, Ballista settings, known limitations, the copy audit) is in
+[TECHNICAL.md](TECHNICAL.md).
 
 ## What it is
 
 polars-bio runs its interval operations inside one process on DataFusion. Each operation is a
 DataFusion `TableProvider` whose physical plan contains a custom node (`IntervalJoinExec`,
 produced by the crate's optimizer rule for overlap; `MergeExec`, `SubtractExec`, `NearestExec`,
-`CountOverlapsExec`, built directly in `scan()`). Ballista can run such a plan
-on a cluster only if it can serialize it twice: the logical plan from the client to the scheduler,
-and every stage's physical plan from the scheduler to the executors. Neither the vendored
-providers nor their physical nodes have serialization, and their fields are private. This crate
-adds what is missing:
+`CountOverlapsExec`, built directly in `scan()`). Ballista can run such a plan on a cluster only
+if it can serialize it twice: the logical plan from the client to the scheduler, and every
+stage's physical plan from the scheduler to the executors. This crate adds the serialization and
+a plan shape for a cluster:
 
+- **One index per query, equal parts of the other input.** Overlap, nearest, coverage and
+  subtract run in one stage of P tasks (`IndexedProbeExec`, `src/indexed_probe.rs`). Each task
+  reads one of P equal row ranges of the probe input (`src/row_range.rs`) and streams it through
+  the vendored kernel against an index of the whole other input. The index is built once per
+  query and mapped by every executor (`BIO_INDEX_MODE=shared`, a lock file in `BIO_INDEX_DIR`,
+  `src/index_lock.rs`, `src/index_file.rs`) or built once per executor process
+  (`BIO_INDEX_MODE=local`). No shuffle and no table inside the plan.
+- **Merge in two phases** (`src/two_phase_merge.rs`): each task merges its equal part
+  (`PartialMergeExec`), one task glues the seams between the parts (`FinalMergeExec`). Only the
+  partial results are exchanged.
+- **Result mode A** (`src/result_sink.rs`, `bench_client --result-mode count|checksum`): each
+  task reduces its result to one row `{rows, checksum}` (`ResultSinkExec`), so the measured time
+  covers the computation, not the transfer of the result to the client. Mode `full` returns the
+  rows.
 - **SQL table functions** `dist_overlap`, `dist_nearest`, `dist_coverage`, `dist_merge` and
-  `dist_subtract` (`src/dist_udtf.rs`), registered in the client session.
-- **`DistBioProvider`** (`src/dist_provider.rs`), a `TableProvider` that wraps the vendored
-  provider and keeps its constructor arguments (`DistPayload`, `src/dist_payload.rs`) next to it,
-  so the provider can be rebuilt on the other side of the network. Its `scan()` delegates to the
-  vendored provider, so the algorithms (COITrees and the others) are not reimplemented.
-- **A logical codec**, `BioDistLogicalCodec` (`src/logical_codec.rs`): `DistBioProvider` to
-  bytes and back (client to scheduler).
-- **Physical codecs**, `BioRangesPhysicalCodec` (`src/bio_phys_codec.rs`; `MergeExec`,
-  `SubtractExec`, `NearestExec`, `DistCoverageExec`) delegating to `IntervalJoinPhysicalCodec`
-  (`src/physical_codec.rs`; `IntervalJoinExec`), which delegates to Ballista's default codec
-  (scheduler to executors).
-- **`DistCoverageExec`** (`src/coverage_node.rs`), a carrier node for coverage: the vendored
-  `CountOverlapsExec` discards the table it indexes, so it cannot be serialized.
-- **A broadcast guard** (`src/broadcast.rs`): nearest and coverage ship their indexed table inside
-  the physical plan; a table too large for the gRPC message limit fails at planning time instead
-  of hanging the query, provided every executor has at most two task slots (the guard counts two
-  copies of the table per message; see TECHNICAL.md).
+  `dist_subtract` (`src/dist_udtf.rs`), registered in the client session, and
+  **`DistBioProvider`** (`src/dist_provider.rs`), a `TableProvider` that keeps the query
+  (`DistQuery`: the operation's arguments and the options, `src/dist_payload.rs`,
+  `src/dist_options.rs`) so the plan can be rebuilt on the other side of the network.
+- **A logical codec**, `BioDistLogicalCodec` (`src/logical_codec.rs`, client to scheduler), and
+  **physical codecs**, `BioRangesPhysicalCodec` (`src/bio_phys_codec.rs`; the nodes above and
+  the row-range scan) delegating to `IntervalJoinPhysicalCodec` (`src/physical_codec.rs`; the
+  overlap kernel template), which delegates to Ballista's default codec (scheduler to
+  executors).
 - **One session configuration for every process** (`src/cluster.rs`): codecs, the bio planner
   rules and the Ballista settings the plans depend on.
 
@@ -63,9 +70,9 @@ inside the client process).
 One query on a cluster of separate processes, from the client to the result: first an overview,
 then every step in detail. Arrows are messages between processes; boxes are work inside one
 process. Capitals mark where the plan is serialized (LOGICAL PLAN, PHYSICAL PLAN) and where data
-crosses processes: shuffle data between executors (Arrow Flight `do_action` block transfer), the
-final result to the client (Arrow Flight `do_get`), and the broadcast table inside the physical
-plan (nearest and coverage only).
+crosses processes: the INDEX file that one task writes and every executor maps (mode `shared`),
+shuffle data between executors (merge only; Arrow Flight `do_action` block transfer), and the
+final result to the client (Arrow Flight `do_get`).
 
 ```mermaid
 %%{init: {"sequence": {"mirrorActors": false}}}%%
@@ -76,10 +83,10 @@ sequenceDiagram
 
     Note over C: 1. Build the query:<br/>SQL with our table function,<br/>e.g. dist_overlap(...)
     C->>S: 2. LOGICAL PLAN,<br/>serialized by our logical codec
-    Note over S: 3. Decode our table provider,<br/>plan the stages: shuffle<br/>or broadcast
+    Note over S: 3. Decode our table provider,<br/>plan one stage of P tasks<br/>(merge: two stages)
     loop every stage
         S->>E: 4. Tasks: PHYSICAL PLAN,<br/>serialized by our physical codec
-        Note over E: 5. Run the interval operators<br/>(vendored), exchange SHUFFLE<br/>DATA between executors (if any)
+        Note over E: 5. Build or map the INDEX,<br/>run the vendored kernel over<br/>the task's part (merge: SHUFFLE<br/>DATA of the partial results)
         E-->>S: 6. Task status
     end
     S-->>C: 7. Job done, locations<br/>of the final partitions
@@ -91,13 +98,13 @@ In words:
 
 1. The client builds the query: SQL that calls one of our table functions.
 2. The logical plan goes to the scheduler; our logical codec serializes our part of it.
-3. The scheduler decodes our table provider and cuts the plan into stages: rows are shuffled by
-   chromosome (merge, subtract), the build side goes through a shuffle (overlap), or the indexed
-   table is broadcast inside the plan (nearest, coverage).
+3. The scheduler decodes our table provider and plans one stage of P tasks, each with an equal
+   row range of the probe input (overlap, nearest, coverage, subtract), or two stages for merge
+   (each task merges its part, one task glues the seams).
 4. For every stage the scheduler sends tasks to the executors; our physical codec serializes the
    interval operators in the plan of every task.
-5. Executors run the interval operators (from the vendored crate) and exchange shuffle data
-   where the plan has a shuffle.
+5. Executors build the index once (or map the file another task built) and run the interval
+   kernels (from the vendored crate) over their parts; only merge exchanges shuffle data.
 6. Executors report the task status; the scheduler starts the next stage.
 7. When the last stage is done, the client learns where the final partitions are.
 8. The client fetches the result directly from the executors.
@@ -134,8 +141,8 @@ sequenceDiagram
 #### Step 3: planning in the scheduler
 
 The scheduler rebuilds our table provider from the plan; our provider's `scan` builds the
-operators (fixing overlap to CollectLeft and checking that a broadcast table fits), and DataFusion
-and Ballista cut the physical plan into stages.
+nodes over P equal row ranges of the probe input, and DataFusion and Ballista cut the physical
+plan into stages.
 
 ```mermaid
 %%{init: {"sequence": {"mirrorActors": false}}}%%
@@ -146,9 +153,9 @@ sequenceDiagram
     Note over S: 3b. DistPayload::decode<br/>→ DistBioProvider::build<br/>(session from bio_session_state)
     Note over S: 3c. TaskManager::submit_plan<br/>→ AdaptiveExecutionGraph::try_new
     Note over S: 3d. AdaptivePlanner::try_new<br/>→ create_physical_plan<br/>→ DistBioProvider::scan
-    Note over S: 3e. vendored provider scan<br/>→ collect_left_at_planning<br/>→ check_broadcast_fits
-    Note over S: 3f. EnsureRequirements: hash<br/>RepartitionExec on the chromosome,<br/>CoalescePartitionsExec over a<br/>CollectLeft build side
-    Note over S: 3g. DistributedExchangeRule<br/>→ stages ending in ShuffleWriterExec<br/>or SortShuffleWriterExec
+    Note over S: 3e. row_range_scan (P equal parts)<br/>→ IndexedProbeExec (overlap: kernel<br/>template from the vendored provider)<br/>or two_phase_merge; mode A:<br/>ResultSinkExec on top
+    Note over S: 3f. EnsureRequirements: no hash<br/>repartition (no node requires one)
+    Note over S: 3g. DistributedExchangeRule<br/>→ stages ending in ShuffleWriterExec
 ```
 
 #### Steps 4 to 6: tasks, execution, shuffle
@@ -166,14 +173,14 @@ sequenceDiagram
 
     Note over S: 4a. TaskManager::launch_multi_task<br/>→ prepare_multi_task_definition<br/>→ restrict_plan_to_partitions
     Note over S: 4b. PhysicalPlanNode::<br/>try_from_physical_plan<br/>BioRangesPhysicalCodec::try_encode<br/>→ IntervalJoinPhysicalCodec::try_encode
-    S->>E: 4c. gRPC launch_multi_task<br/>(LaunchMultiTaskParams), one<br/>MultiTaskDefinition per task:<br/>PHYSICAL PLAN encoded per task<br/>(nearest, coverage: the BROADCAST<br/>TABLE inside, as Arrow IPC)
+    S->>E: 4c. gRPC launch_multi_task<br/>(LaunchMultiTaskParams), one<br/>MultiTaskDefinition per task:<br/>PHYSICAL PLAN encoded per task<br/>(paths, schemas, row ranges:<br/>a few KB, no data)
     Note over E: 5a. ExecutorServer::launch_multi_task<br/>→ get_task_definition_vec
-    Note over E: 5b. BioRangesPhysicalCodec::try_decode<br/>→ MergeExec / SubtractExec /<br/>NearestExec / DistCoverageExec<br/>IntervalJoinPhysicalCodec::try_decode<br/>→ IntervalJoinExec (alg=Coitrees)
-    Note over E: 5c. Executor::execute_query_stage
-    E->>O: 5d. SHUFFLE DATA: ShuffleReaderExec<br/>fetch_partition_remote<br/>→ Arrow Flight do_action<br/>IO_BLOCK_TRANSPORT
+    Note over E: 5b. BioRangesPhysicalCodec::try_decode<br/>→ IndexedProbeExec / PartialMergeExec /<br/>FinalMergeExec / ResultSinkExec /<br/>row-range scan<br/>IntervalJoinPhysicalCodec::try_decode<br/>→ overlap kernel template
+    Note over E: 5c. Executor::execute_query_stage<br/>IndexedProbeExec: registry → mode shared:<br/>build_or_wait (one task builds<br/>BIO_INDEX_DIR/query/kind/index.arrow,<br/>the others mmap it); mode local:<br/>the first task of the process builds it
+    E->>O: 5d. SHUFFLE DATA (merge phase 2):<br/>shuffle reader<br/>fetch_partition_remote<br/>→ Arrow Flight do_action<br/>IO_BLOCK_TRANSPORT
     O-->>E: partitions of the earlier stage<br/>(BallistaFlightService)
     Note over E: 5e. own partitions:<br/>fetch_partition_local<br/>(read from the work directory)
-    Note over E: 5f. ShuffleWriterExec or<br/>SortShuffleWriterExec writes<br/>this stage's partitions<br/>to the work directory
+    Note over E: 5f. ShuffleWriterExec writes<br/>this stage's partitions<br/>(uncompressed) to the<br/>work directory
     E-->>S: 6. gRPC update_task_status<br/>(UpdateTaskStatusParams)
 ```
 
@@ -191,7 +198,8 @@ sequenceDiagram
     S-->>C: 7. job status stream<br/>(GetJobStatusResult):<br/>successful, final<br/>partition locations
     C->>E: 8a. RESULT: fetch_partition<br/>→ Arrow Flight do_get<br/>for every final partition
     E-->>C: 8b. RecordBatch stream
-    Note over C: 8c. bench_client checksums it,<br/>dist_ops prints it
+    Note over C: 8c. bench_client checksums it<br/>(mode A: sums one row per task),<br/>dist_ops prints it
+    Note over C: 8d. remove_issued_index_dirs:<br/>the query's index directory
 ```
 
 In standalone mode (no `BALLISTA_SCHEDULER_URL`) the same steps run inside the client process:
@@ -220,11 +228,14 @@ flowchart TB
 In words:
 
 - **ballista_genomics** (this repository): the binaries, the table functions `dist_*`, our table
-  providers and our codecs.
+  provider, our execution nodes (`IndexedProbeExec`, `PartialMergeExec`, `FinalMergeExec`,
+  `ResultSinkExec`), the index file and its lock, and our codecs.
 - **Apache Ballista**: the client, the scheduler and the executor; it cuts the plan into stages
   and moves tasks and shuffle data between processes.
-- **datafusion-bio-function-ranges** (vendored): the interval algorithms (interval join, merge,
-  subtract, nearest, coverage); two visibility patches make public the items our codecs need.
+- **datafusion-bio-function-ranges** and **coitrees** (vendored): the interval algorithms
+  (interval join, merge, subtract, nearest, coverage) and the COITree; visibility patches make
+  public the items our nodes need, four marked logic patches let an index be prebuilt and borrowed
+  from a mapped file (`vendor/PATCH.md`).
 - **Apache DataFusion**: plans and runs the query in every process; our codecs implement its
   codec interfaces (datafusion-proto).
 
@@ -246,8 +257,8 @@ flowchart TB
         BINS["binaries: ballista_node,<br/>bench_client, dist_ops<br/>runner::connect_from_env"]
         CLUSTER["cluster::bio_ballista_config<br/>cluster::bio_session_state"]
         UDTF["DistTableFunction<br/>dist_overlap / dist_merge /<br/>dist_subtract / dist_nearest /<br/>dist_coverage"]
-        PROV["DistBioProvider + DistPayload<br/>scan: collect_left_at_planning,<br/>check_broadcast_fits"]
-        COVP["DistCoverageProvider<br/>DistCoverageExec (carrier node)"]
+        PROV["DistBioProvider + DistQuery<br/>scan: row_range_scan (P parts),<br/>overlap_template, two_phase_merge"]
+        NODES["IndexedProbeExec (index_lock,<br/>index_file, index_registry,<br/>streaming_subtract)<br/>PartialMergeExec, FinalMergeExec<br/>ResultSinkExec"]
     end
 
     subgraph BALLISTA ["Ballista 55.0.0"]
@@ -258,7 +269,7 @@ flowchart TB
         direction TB
         BSESS["BioSessionExt::new_with_bio<br/>IntervalJoinPhysicalOptimizationRule"]
         BPROV["OverlapProvider, MergeProvider,<br/>SubtractProvider, NearestProvider,<br/>CountOverlapsProvider"]
-        BNODES["IntervalJoinExec<br/>(public constructor)<br/>MergeExec, SubtractExec,<br/>NearestExec, CountOverlapsExec<br/>(patch 2: pub struct and fields)"]
+        BNODES["IntervalJoinExec<br/>(L2: prebuilt build side)<br/>MergeExec, NearestExec,<br/>CountOverlapsExec<br/>(patch 2: pub struct and fields)"]
     end
 
     subgraph DFG ["DataFusion 55.2.0"]
@@ -269,9 +280,9 @@ flowchart TB
     BINS --> BCLIENT
     CLUSTER --> BSESS
     UDTF --> PROV
-    PROV -->|"scan() delegates to"| BPROV
-    PROV --> COVP
-    COVP -->|"wraps"| BNODES
+    PROV -->|"schema, overlap template"| BPROV
+    PROV --> NODES
+    NODES -->|"runs the kernels of"| BNODES
     BSESS --> BPROV
     BPROV --> BNODES
     BPROV --> DFCORE
@@ -280,7 +291,8 @@ flowchart TB
 #### Codecs and serialization
 
 Our three codecs, what each one delegates to, and the vendored items they rebuild on the other
-side (the items the two visibility patches make public).
+side (the items the visibility patches make public). A task plan carries no data: the index is
+built by the executors (TECHNICAL.md, "Index once").
 
 ```mermaid
 flowchart TB
@@ -288,9 +300,9 @@ flowchart TB
         direction TB
         CLUSTER["cluster::bio_ballista_config"]
         LCODEC["BioDistLogicalCodec<br/>(rebuilds DistBioProvider)"]
-        PCODEC["BioRangesPhysicalCodec<br/>(MergeExec, SubtractExec,<br/>NearestExec, DistCoverageExec)"]
-        IJCODEC["IntervalJoinPhysicalCodec<br/>(IntervalJoinExec)"]
-        CIO["codec_io: binary encoding,<br/>schema as protobuf,<br/>RecordBatch as Arrow IPC"]
+        PCODEC["BioRangesPhysicalCodec<br/>(IndexedProbeExec, PartialMergeExec,<br/>FinalMergeExec, ResultSinkExec,<br/>row-range scan)"]
+        IJCODEC["IntervalJoinPhysicalCodec<br/>(IntervalJoinExec: overlap<br/>kernel template)"]
+        CIO["codec_io: binary encoding,<br/>schema as protobuf"]
     end
 
     subgraph BALLISTA ["Ballista 55.0.0"]
@@ -300,13 +312,12 @@ flowchart TB
     subgraph DFG ["DataFusion 55.2.0"]
         direction TB
         DFPROTO["datafusion-proto:<br/>LogicalExtensionCodec,<br/>PhysicalExtensionCodec,<br/>serialize_physical_expr /<br/>parse_physical_expr"]
-        ARROW["Arrow IPC:<br/>StreamWriter / StreamReader"]
     end
 
     subgraph BIOV ["datafusion-bio-function-ranges<br/>v0.25.0 (vendor/, patched)"]
         direction TB
-        BNODES["IntervalJoinExec, MergeExec,<br/>SubtractExec, NearestExec,<br/>CountOverlapsExec"]
-        BIDX["patch 1: pub mod intervals<br/>→ ColIntervals, parse_intervals<br/>patch 2: build_nearest_indexes,<br/>CountOverlapsIndex,<br/>build_coitree_from_batches,<br/>build_count_index_from_batches"]
+        BNODES["IntervalJoinExec"]
+        BIDX["patch 1: pub mod intervals<br/>→ ColIntervals, parse_intervals"]
     end
 
     CLUSTER -->|"registers in SessionConfig"| LCODEC
@@ -314,13 +325,10 @@ flowchart TB
     LCODEC -->|"delegates other nodes"| BCODEC
     PCODEC -->|"delegates other nodes"| IJCODEC
     IJCODEC -->|"delegates other nodes"| BCODEC
-    PCODEC -->|"builds node literals"| BNODES
-    PCODEC -->|"rebuilds indexes"| BIDX
     IJCODEC -->|"IntervalJoinExec::try_new"| BNODES
     IJCODEC -->|"parse_intervals"| BIDX
     IJCODEC --> DFPROTO
     PCODEC --> CIO
-    CIO --> ARROW
     LCODEC -.->|"implements"| DFPROTO
     PCODEC -.->|"implements"| DFPROTO
 ```
@@ -336,11 +344,11 @@ flowchart TB
         BCLIENT["client: BallistaQueryPlanner,<br/>DistributedQueryExec"]
         BSCHED["scheduler: SchedulerServer,<br/>AdaptivePlanner,<br/>TaskManager::launch_multi_task,<br/>restrict_plan_to_partitions"]
         BEXEC["executor: ExecutorServer,<br/>Executor::execute_query_stage,<br/>BallistaFlightService"]
-        BSHUF["ShuffleWriterExec,<br/>SortShuffleWriterExec,<br/>ShuffleReaderExec,<br/>RangeShuffleReaderExec"]
+        BSHUF["ShuffleWriterExec,<br/>ShuffleReaderExec,<br/>RangeShuffleReaderExec"]
     end
 
     subgraph DFG ["DataFusion 55.2.0"]
-        DFOPT["EnsureRequirements:<br/>RepartitionExec (Hash),<br/>CoalescePartitionsExec"]
+        DFOPT["EnsureRequirements:<br/>SortPreservingMergeExec<br/>(merge, sorted results)"]
     end
 
     BCLIENT -->|"ExecuteQueryParams<br/>(logical plan)"| BSCHED
@@ -352,29 +360,29 @@ flowchart TB
 ## Distribution strategy per operation
 
 From `EXPLAIN ANALYZE` on a cluster of separate processes with two executors of one slot each
-(`BIO_TARGET_PARTITIONS=2`, release binaries, `bench_client --explain-analyze`), on the
-databio-8p pair 2-7: the first table is `exons` (438 694 intervals), the second `ex-anno`
-(1 194 285 intervals); merge runs on `ex-anno` alone. databio-8p is the interval dataset of the
-polars-bio benchmark (polars-bio-bench), Parquet files in 8 parts per dataset;
+(`BIO_TARGET_PARTITIONS=2`, `BIO_INDEX_MODE=shared`, `bench_client --result-mode checksum
+--explain-analyze`, the commands of TECHNICAL.md section 11), on the databio-8p pair 2-7: the
+first table is `exons` (438 694 intervals), the second `ex-anno` (1 194 285 intervals); merge runs
+on `ex-anno` alone. databio-8p is the interval dataset of the polars-bio benchmark
+(polars-bio-bench), Parquet files in 8 parts per dataset;
 [genomics-engines-bench](https://github.com/mkowalewski1282/genomics-engines-bench) downloads it
-with its `bench/data/download.py`. The operator names are as they appear in
-the plans.
+with its `bench/data/download.py`. The operator names are as they appear in the plans.
 
 | Operation | Physical node | How the work is split | Stages observed (tasks) | Crosses processes |
 |---|---|---|---|---|
-| overlap | `IntervalJoinExec: mode=CollectLeft, alg=Coitrees` | Every join task builds the COITrees index from the whole build side and probes it with its own partition of the other side. The build side (the join's left input, `ex-anno`) is scanned once and written to shuffle; each join task reads all of it through `CoalescePartitionsExec` ← `ShuffleReaderExec`. The probe side (`exons`) is scanned directly, one file group per task. | 2: scan of `ex-anno` → `ShuffleWriterExec` (2); join (2), `build_input_rows` = 2.39 M = 2 tasks × 1.19 M | the whole build side, to every join task (shuffle files, Flight) |
-| merge | `MergeExec` | Rows hash-partitioned by chromosome (`SortShuffleWriterExec: partitioning=Hash([contig@0], 2)`); one `MergeExec` per partition, so all intervals of a chromosome meet in one task. | 2: scan → hash shuffle (2); `MergeExec` ← `ShuffleReaderExec ... Hash([contig@0], 2)` (2) | shuffle partitions by chromosome |
-| subtract | `SubtractExec` (two inputs) | Both sides hash-partitioned by chromosome into the same partitions; task *i* subtracts partition *i* of the right side from partition *i* of the left. | 3: `exons` → hash shuffle (2); `ex-anno` → hash shuffle (2); `SubtractExec` ← 2 × `ShuffleReaderExec` (2) | shuffle partitions of both sides |
-| nearest | `NearestExec` | Broadcast: the indexed table (`ex-anno`) travels inside the physical plan as Arrow IPC; every task rebuilds the index and processes its own partition of the queried side (`exons`). No shuffle. | 1: `NearestExec` directly over the scan of `exons` (2); payload 28 751 052 B per task | the broadcast payload inside `launch_multi_task` |
-| coverage | `DistCoverageExec` over `CountOverlapsExec` | As nearest: `DistCoverageExec: coverage=true, broadcast_rows=1194285` carries the indexed table. | 1: `DistCoverageExec` directly over the scan of `exons` (2); payload 28 751 052 B per task | the broadcast payload inside `launch_multi_task` |
+| overlap | `IndexedProbeExec: op=overlap, indexed=df1` | The smaller input (`exons`, by the row counts in the Parquet footers) is indexed once (`index_builds=1, index_loads=1`, `index_rows` = 438.7 K); each task streams its equal part of `ex-anno` (`rows_per_partition=[597144, 597141]`) through the vendored `IntervalJoinExec` against the shared index. `BIO_OVERLAP_INDEX_SIDE=right` always indexes df2, as polars-bio. | 1 (2) | the index file (mapped), one result row per task |
+| nearest | `IndexedProbeExec: op=nearest` | `ex-anno` indexed once (`index_rows` = 1.19 M); each task streams its part of `exons` (`[219347, 219347]`) through `NearestExec`. | 1 (2) | the index file, one result row per task |
+| coverage | `IndexedProbeExec: op=coverage` | `ex-anno` indexed once as merged COITrees (`index_rows` = 308.6 K); each task streams its part of `exons` through `CountOverlapsExec`. | 1 (2) | the index file, one result row per task |
+| subtract | `IndexedProbeExec: op=subtract` | `ex-anno` indexed once (raw bounds, `index_rows` = 1.19 M); each task streams its part of `exons` and cuts every row by the intervals it overlaps (`streaming_subtract.rs`). | 1 (2) | the index file, one result row per task |
+| merge | `PartialMergeExec`, `FinalMergeExec` | Each task merges its equal part of `ex-anno` (`[597144, 597141]`, 468.0 K partial intervals in all); one task reads them sorted (`SortPreservingMergeExec` ← `RangeShuffleReaderExec`) and glues the seams (308.9 K intervals). | 2: partial merge (2); final merge (1) | the partial results (shuffle), one result row |
 
-Every stage ends in a shuffle writer (`SortShuffleWriterExec` for a hash shuffle,
-`ShuffleWriterExec` otherwise); the client reads the partitions of the last stage from the
-executors over Arrow Flight. `bench_client` queries have no `ORDER BY`, so the last stage is
-the operation's stage. `dist_ops` sorts its result, which adds one single-partition stage
-(`SortPreservingMergeExec` ← `RangeShuffleReaderExec`); on its CSV data overlap stays in one stage
-because each side is a single file and already satisfies `CollectLeft`. TECHNICAL.md describes
-each operation, the plans and the reasons behind these strategies.
+In result mode A every task ends in `ResultSinkExec` (`{rows, checksum}`), so the last stage
+writes one row per task; in mode `full` it writes the result rows. Every stage ends in a
+`ShuffleWriterExec` (uncompressed); the client reads the partitions of the last stage from the
+executors over Arrow Flight. `bench_client` queries have no `ORDER BY`; `dist_ops` sorts its
+result, which adds one single-partition stage (`SortPreservingMergeExec` ←
+`RangeShuffleReaderExec`) to nearest, coverage and subtract. TECHNICAL.md describes each
+operation, the index built once, the plans and the reasons behind these strategies.
 
 ## Versions
 
@@ -382,7 +390,7 @@ each operation, the plans and the reasons behind these strategies.
 |---|---|
 | Apache Ballista (`ballista`, `ballista-core`, `ballista-scheduler`, `ballista-executor`) | 55.0.0 |
 | Apache DataFusion (`datafusion`, `datafusion-proto`) | 55.2.0 (`datafusion = "=55.2.0"`) |
-| `datafusion-bio-function-ranges` | v0.25.0, vendored in `vendor/` with two visibility patches and logic patches ([LOGIC PATCHES](vendor/PATCH.md#logic-patches-not-visibility-only)) |
+| `datafusion-bio-function-ranges` | v0.25.0, vendored in `vendor/` with visibility patches and logic patches ([LOGIC PATCHES](vendor/PATCH.md#logic-patches-not-visibility-only)) |
 | `coitrees` | 0.4.0, vendored in `vendor/` with a logic patch (L1 in [vendor/PATCH.md](vendor/PATCH.md#logic-patches-not-visibility-only)) |
 | Rust | 1.95.0 (`rust-toolchain.toml`) |
 
@@ -462,7 +470,8 @@ Time: 0.0627s
 ```
 
 `gene_A1` = [100, 200) and `gene_A2` = [150, 300) are in different files of `parts_a/`; the merged
-[100, 300) appears only because the hash shuffle by chromosome brought them into one partition.
+[100, 300) appears because the second phase glues the merged parts of the two files
+(`FinalMergeExec`, TECHNICAL.md section 6.2).
 `output/cluster/dist_merge_explain.txt` holds the distributed plan with its stages
 (`=========SuccessfulStage[stage_id=N, partitions=M]=========`) and operator metrics. The other
 operations: `dist_ops overlap|nearest|coverage|subtract`.
@@ -478,14 +487,20 @@ BALLISTA_SCHEDULER_URL=df://localhost:50050 ./target/release/bench_client \
 
 Without `--cols` it expects the databio-8p column names (`contig,pos_start,pos_end`).
 `--explain-analyze FILE` writes the plan instead of measuring; `--version-info` prints the
-versions and the Ballista settings of the cluster configuration. Environment variables, read by
-the client and by `ballista_node`:
+versions and the Ballista settings of the cluster configuration; `--result-mode count|checksum`
+reduces the result of every task to one row `{rows, checksum}` (result mode A; default `full`,
+the whole result to the client). Environment variables, read by the client and by
+`ballista_node` (the `BIO_INDEX_*` and `BIO_OVERLAP_INDEX_SIDE` options by the client only: they
+travel with the query):
 
 | Variable | Meaning |
 |---|---|
 | `BALLISTA_SCHEDULER_URL` | scheduler address (`df://host:port`); unset or empty: standalone mode |
 | `BIO_TARGET_PARTITIONS` | `target_partitions` of every session, an integer ≥ 2 (default 4); must be the same in all processes |
 | `BALLISTA_GRPC_MAX_MESSAGE_BYTES` | gRPC message limit of the client, scheduler and executors, 16 MiB to 4 GiB − 1 (default 512 MiB); must be the same in all processes |
+| `BIO_INDEX_MODE` | `shared` (default): one task of a query builds the index into a file, every executor maps it; `local`: every executor process builds its own |
+| `BIO_OVERLAP_INDEX_SIDE` | `smaller` (default): overlap indexes the input with fewer rows; `right`: always df2, as polars-bio |
+| `BIO_INDEX_DIR` | index files of mode `shared`, a directory every cluster process sees (default `.bio_index` in the client's working directory); the client removes a query's subdirectory when the query ends |
 | `DIST_OUTPUT_DIR` | where `dist_ops` writes its result and plan (default `output/`) |
 | `RUST_LOG` | log filter (`ballista_node` logs at `info` by default; `bench_client` logs only when it is set) |
 
@@ -505,7 +520,9 @@ uv run pytest -m "not real_data"
 | Test file | Checks |
 |---|---|
 | `test_ballista_overlap.py`, `test_ballista_distributed_ops.py` | the `ballista_genomics` and `dist_ops` binaries (standalone mode) against polars-bio, all five operations |
-| `test_ballista_distribution_evidence.py` | the plan shape of every operation (stages, hash shuffle, broadcast, `CollectLeft` with the whole build side in every task) and that the Ballista settings of the cluster configuration match TECHNICAL.md |
+| `test_ballista_distribution_evidence.py` | the plan shape of every operation (one stage over equal parts with the index built once, two-phase merge, no shuffle of the input), the index built once per query (`shared`) or per executor (`local`), that the Ballista settings of the cluster configuration match TECHNICAL.md, and that the copy audit there lists every execution node |
+| `test_index_once.py` | all five operations on `IndexedProbeExec` and the two-phase merge against polars-bio, both index modes and overlap sides, P = 2, 3, 4, empty indexed sides, two queries on one cluster |
+| `test_row_range_split.py`, `test_result_modes.py` | the equal row-range split of the inputs, and result mode A (`{rows, checksum}`) against mode `full` |
 | `test_ballista_multiprocess.py` | a scheduler and two executors as separate processes: results, work on both executors, an executor without codecs (`--no-codecs`) cannot decode the plan |
 | `test_ballista_parquet.py` | `bench_client` on a generated dataset in the databio-8p layout (directories of Parquet files, edge cases), standalone and on a cluster |
 | `test_merge_correctness.py`, `test_nearest_correctness.py`, `test_coverage_subtract_correctness.py` | the `*_local` binaries (one process, plain DataFusion) against polars-bio |

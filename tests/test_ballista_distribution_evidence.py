@@ -365,3 +365,32 @@ def test_scheduling_settings_are_explicit():
     shared = _declared("ballista.scheduler.share_file_statistics_cache")
     assert shared == "false", shared
     assert info["share_file_statistics_cache"] is False
+
+
+def test_shuffle_codec_is_none():
+    """The shuffle writer does not compress (the only exchanges left are the result rows and the
+    partial merge results); the value from the cluster configuration is the one in TECHNICAL.md."""
+    declared = _declared("ballista.shuffle.compression.codec")
+    assert declared == "none", declared
+    assert _version_info()["shuffle_compression_codec"] == declared
+
+
+def test_aqe_partition_coalescing_is_off():
+    declared = _declared("ballista.planner.coalesce.enabled")
+    assert declared == "false", declared
+    assert _version_info()["coalesce_enabled"] is False
+
+
+def test_technical_doc_lists_copy_audit():
+    """TECHNICAL.md has the copy audit table, and every execution node of src/ is in it."""
+    text = TECHNICAL_DOC.read_text()
+    assert "## Copy audit" in text, "no copy audit section"
+    audit = text[text.index("## Copy audit"):]
+    audit = audit[: audit.find("\n## ", 4)] if "\n## " in audit[4:] else audit
+    assert "| hop |" in audit.lower() or "| Hop |" in audit, audit[:500]
+    nodes = set()
+    for path in (BALLISTA_DIR / "src").rglob("*.rs"):
+        nodes.update(re.findall(r"impl ExecutionPlan for (\w+)", path.read_text()))
+    assert nodes, "no execution nodes found"
+    missing = sorted(n for n in nodes if f"`{n}`" not in audit)
+    assert not missing, f"nodes missing from the copy audit: {missing}"

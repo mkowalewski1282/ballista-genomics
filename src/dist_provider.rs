@@ -370,6 +370,7 @@ pub(crate) fn check_probe_path(plan: &Arc<dyn ExecutionPlan>, probe_schema: &Sch
 /// empty stand-in, and - when df1 is indexed - a projection that puts the columns back in the
 /// order and under the names of the result (`left_*` = df1, `right_*` = df2). Selecting and
 /// renaming columns does not copy data.
+#[allow(clippy::too_many_arguments)]
 async fn overlap_template(
     session: &Arc<DFSessionContext>,
     state: &dyn Session,
