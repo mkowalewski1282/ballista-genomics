@@ -111,6 +111,10 @@ impl Cols {
         (self.0.clone(), self.1.clone(), self.2.clone())
     }
 
+    pub fn as_refs(&self) -> (&str, &str, &str) {
+        (&self.0, &self.1, &self.2)
+    }
+
     pub fn as_vec(&self) -> Vec<String> {
         vec![self.0.clone(), self.1.clone(), self.2.clone()]
     }

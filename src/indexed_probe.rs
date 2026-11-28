@@ -42,7 +42,16 @@ use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
     ReplaceChildrenOptions, execute_stream,
 };
-use datafusion_bio_function_ranges::{IntervalJoinExec, PrebuiltBuildSide, build_prebuilt_build_side};
+use datafusion::arrow::compute::concat_batches;
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::physical_plan::collect;
+use datafusion_bio_function_ranges::{
+    CountOverlapsExec, CountOverlapsIndex, FilterOp, IntervalJoinExec, NearestExec, PrebuiltBuildSide,
+    build_coitree_from_batches, build_count_index_from_batches, build_nearest_indexes,
+    build_prebuilt_build_side,
+};
+
+use crate::bio_phys_codec::{placeholder_props, recompute_with_children};
 use futures::{StreamExt, TryStreamExt};
 
 use crate::dist_options::{DistOptions, IndexMode};
@@ -95,6 +104,8 @@ pub struct IndexedProbeExec {
     pub probe: Arc<dyn ExecutionPlan>,
     pub probe_cols: Cols,
     pub schema: SchemaRef,
+    /// Overlap: the kernel template (the join with the indexed input's scan as its build
+    /// side); nearest, coverage: the scan of the indexed input.
     pub template: Arc<dyn ExecutionPlan>,
     metrics: ExecutionPlanMetricsSet,
     cache: Arc<PlanProperties>,
@@ -114,7 +125,7 @@ impl IndexedProbeExec {
         schema: SchemaRef,
         template: Arc<dyn ExecutionPlan>,
     ) -> Result<Self> {
-        if template.schema().fields() != schema.fields() {
+        if matches!(op, ProbeOp::Overlap { .. }) && template.schema().fields() != schema.fields() {
             return internal_err!("IndexedProbeExec: the template's output schema differs from the node's");
         }
         let partitions = probe.properties().partitioning.partition_count();
@@ -221,6 +232,8 @@ impl ProbeMetrics {
 /// Everything a task needs to get the index, detached from the node (moved into the stream).
 struct IndexJob {
     op: ProbeOp,
+    /// The interval columns of the indexed input.
+    cols: Cols,
     key: IndexKey,
     index_dir: PathBuf,
     source: IndexSource,
@@ -301,9 +314,33 @@ impl IndexJob {
                 .await?;
                 Ok(IndexData::Overlap(Arc::new(side)))
             }
+            ProbeOp::Nearest { .. } => {
+                // The index points to rows of one batch (as `NearestProvider::scan` builds it).
+                let batch = self.indexed_batch().await?;
+                let indexes = build_nearest_indexes(&batch, self.cols.as_refs())?;
+                Ok(IndexData::Nearest { batch, indexes: Arc::new(indexes) })
+            }
+            ProbeOp::Coverage { coverage, .. } => {
+                let batches = collect(Arc::clone(&self.template), Arc::clone(&self.context)).await?;
+                Ok(if coverage {
+                    IndexData::Coverage(Arc::new(build_coitree_from_batches(batches, self.cols.as_refs(), true)?))
+                } else {
+                    IndexData::Count(Arc::new(build_count_index_from_batches(batches, self.cols.as_refs())?))
+                })
+            }
             other => not_impl_err!("IndexedProbeExec: {other:?} is not supported yet"),
         }
     }
+
+    /// The indexed input (the template is its scan) as one batch.
+    async fn indexed_batch(&self) -> Result<RecordBatch> {
+        let batches = collect(Arc::clone(&self.template), Arc::clone(&self.context)).await?;
+        Ok(concat_batches(&self.template.schema(), &batches)?)
+    }
+}
+
+fn filter_op(strict: bool) -> FilterOp {
+    if strict { FilterOp::Strict } else { FilterOp::Weak }
 }
 
 /// Rows of the indexed input in an index.
@@ -327,7 +364,26 @@ fn approx_bytes(data: &IndexData) -> u64 {
             let nodes: usize = trees.iter().map(|(_, t)| t.raw_parts().node_count).sum();
             (nodes * coitrees::node_size::<usize, u32>() + batch.get_array_memory_size()) as u64
         }),
-        _ => 0,
+        IndexData::Nearest { batch, indexes } => {
+            let arrays: usize = indexes
+                .values()
+                .map(|index| {
+                    let (tree, by_start, prefix, by_end) = index.parts();
+                    tree.raw_parts().node_count * coitrees::node_size::<usize, u32>()
+                        + std::mem::size_of_val(by_start)
+                        + std::mem::size_of_val(prefix)
+                        + std::mem::size_of_val(by_end)
+                })
+                .sum();
+            (arrays + batch.get_array_memory_size()) as u64
+        }
+        IndexData::Coverage(trees) => {
+            trees.values().map(|t| t.raw_parts().node_count * coitrees::node_size::<(), u32>()).sum::<usize>() as u64
+        }
+        IndexData::Count(indexes) => {
+            indexes.values().map(|i| std::mem::size_of_val(i.parts().0) * 2).sum::<usize>() as u64
+        }
+        IndexData::Subtract(_) => 0,
     }
 }
 
@@ -433,6 +489,7 @@ impl ExecutionPlan for IndexedProbeExec {
     fn execute(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let job = IndexJob {
             op: self.op,
+            cols: self.indexed_cols.clone(),
             key: IndexKey { query_id: self.query_id, kind: self.op.kind() },
             index_dir: self.index_dir.clone(),
             source: self.source(),
@@ -441,11 +498,47 @@ impl ExecutionPlan for IndexedProbeExec {
             metrics: ProbeMetrics::new(&self.metrics, partition),
         };
         let (template, probe, op) = (Arc::clone(&self.template), Arc::clone(&self.probe), self.op);
+        let (schema, indexed_cols, probe_cols) =
+            (Arc::clone(&self.schema), self.indexed_cols.as_tuple(), self.probe_cols.as_tuple());
         let stream = futures::stream::once(async move {
             let index = job.index().await?;
             let plan = match (op, index.as_ref()) {
                 (ProbeOp::Overlap { .. }, IndexData::Overlap(side)) => {
                     overlap_plan(&template, Arc::clone(side), probe)?
+                }
+                // The kernels' own nodes over the task's probe input, with the shared index; the
+                // batch and the maps are shared through `Arc`s (no copy).
+                (ProbeOp::Nearest { k, include_overlaps, compute_distance, strict }, IndexData::Nearest { batch, indexes }) => {
+                    let exec = NearestExec {
+                        schema: Arc::clone(&schema),
+                        left_batch: Arc::new(batch.clone()),
+                        indexes: Arc::clone(indexes),
+                        right: Arc::clone(&probe),
+                        columns_1: Arc::new(indexed_cols),
+                        columns_2: Arc::new(probe_cols),
+                        filter_op: filter_op(strict),
+                        include_overlaps,
+                        k: k as usize,
+                        compute_distance,
+                        cache: placeholder_props(Arc::clone(&schema)),
+                    };
+                    recompute_with_children(Arc::new(exec), vec![probe])?
+                }
+                (ProbeOp::Coverage { strict, .. }, data @ (IndexData::Coverage(_) | IndexData::Count(_))) => {
+                    let index = match data {
+                        IndexData::Coverage(trees) => CountOverlapsIndex::Coverage(Arc::clone(trees)),
+                        IndexData::Count(indexes) => CountOverlapsIndex::Count(Arc::clone(indexes)),
+                        _ => unreachable!(),
+                    };
+                    let exec = CountOverlapsExec {
+                        schema: Arc::clone(&schema),
+                        index,
+                        right: Arc::clone(&probe),
+                        columns_2: Arc::new(probe_cols),
+                        filter_op: filter_op(strict),
+                        cache: placeholder_props(Arc::clone(&schema)),
+                    };
+                    recompute_with_children(Arc::new(exec), vec![probe])?
                 }
                 (op, data) => return internal_err!("IndexedProbeExec: {op:?} got an index of kind {data:?}"),
             };
@@ -487,41 +580,76 @@ mod tests {
         dir.to_string_lossy().into_owned()
     }
 
-    /// The plan of an overlap task carries no data: its size does not depend on the inputs
+    fn payload(op: &str, df1: &str, df2: &str, side: OverlapSide) -> (DistPayload, OverlapSide) {
+        let cols = Cols("contig".into(), "pos_start".into(), "pos_end".into());
+        let (a, b) = (TableRef::new("df1", df1), TableRef::new("df2", df2));
+        let payload = match op {
+            "overlap" => DistPayload::Overlap { left: a, right: b, cols, strict: true },
+            "nearest" => DistPayload::Nearest {
+                left: b, right: a, lcols: cols.clone(), rcols: cols, strict: true, k: 1,
+                include_overlaps: true, compute_distance: true,
+            },
+            _ => DistPayload::Coverage { left: b, right: a, lcols: cols.clone(), rcols: cols, strict: true, coverage: true },
+        };
+        (payload, side)
+    }
+
+    async fn encoded_plan_bytes(payload: DistPayload, side: OverlapSide, index_dir: &std::path::Path) -> usize {
+        let mut options = DistOptions::from_lookup(|_| None).unwrap().with_result_mode(ResultMode::Count);
+        options.overlap_side = side;
+        options.index_dir = index_dir.to_path_buf();
+        let provider = DistBioProvider::build(DistQuery { payload, options }).await.unwrap();
+        let ctx = SessionContext::new_with_bio(crate::runner::bio_session_config());
+        let plan = provider.scan(&ctx.state(), None, &[], None).await.unwrap();
+        let mut bytes = Vec::new();
+        PhysicalPlanNode::try_from_physical_plan(plan, &BioRangesPhysicalCodec::default())
+            .unwrap()
+            .try_encode(&mut bytes)
+            .unwrap();
+        bytes.len()
+    }
+
+    /// The plan of an indexed task carries no data: its size does not depend on the inputs
     /// (only file paths, schemas and the kernel template travel).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn task_plan_is_small() {
         let tmp = tempfile::tempdir().unwrap();
-        let cols = Cols("contig".into(), "pos_start".into(), "pos_end".into());
-        let mut sizes = Vec::new();
-        for (scale, side) in [(1, OverlapSide::Smaller), (1, OverlapSide::Right), (10, OverlapSide::Smaller)] {
-            let df1 = parquet_dir(&tmp.path().join(format!("a{scale}")), 4_000 * scale, 1);
-            let df2 = parquet_dir(&tmp.path().join(format!("b{scale}")), 2_000 * scale, 9);
-            let mut options = DistOptions::from_lookup(|_| None).unwrap().with_result_mode(ResultMode::Count);
-            options.overlap_side = side;
-            options.index_dir = tmp.path().join("index");
-            let query = DistQuery {
-                payload: DistPayload::Overlap {
-                    left: TableRef::new("df1", &df1),
-                    right: TableRef::new("df2", &df2),
-                    cols: cols.clone(),
-                    strict: true,
-                },
-                options,
-            };
-            let provider = DistBioProvider::build(query).await.unwrap();
-            let ctx = SessionContext::new_with_bio(crate::runner::bio_session_config());
-            let plan = provider.scan(&ctx.state(), None, &[], None).await.unwrap();
-            let mut bytes = Vec::new();
-            PhysicalPlanNode::try_from_physical_plan(plan, &BioRangesPhysicalCodec::default())
-                .unwrap()
-                .try_encode(&mut bytes)
-                .unwrap();
-            assert!(bytes.len() < 64 * 1024, "{side:?}: task plan of {} bytes", bytes.len());
-            sizes.push(bytes.len());
+        let mut dirs = Vec::new();
+        for scale in [1, 10] {
+            dirs.push((
+                parquet_dir(&tmp.path().join(format!("a{scale}")), 4_000 * scale, 1),
+                parquet_dir(&tmp.path().join(format!("b{scale}")), 2_000 * scale, 9),
+            ));
         }
-        // Ten times the rows, the same plan (up to the digits of the paths and statistics).
-        let (small, large) = (sizes[0] as f64, sizes[2] as f64);
-        assert!((large - small).abs() / small < 0.05, "{sizes:?}");
+        for (op, side) in [("overlap", OverlapSide::Smaller), ("overlap", OverlapSide::Right), ("nearest", OverlapSide::Smaller), ("coverage", OverlapSide::Smaller)] {
+            let mut sizes = Vec::new();
+            for (df1, df2) in &dirs {
+                let (payload, side) = payload(op, df1, df2, side);
+                sizes.push(encoded_plan_bytes(payload, side, &tmp.path().join("index")).await);
+            }
+            assert!(sizes.iter().all(|&n| n < 64 * 1024), "{op}/{side:?}: {sizes:?}");
+            // Ten times the rows, the same plan (up to the digits of the paths and statistics).
+            let (small, large) = (sizes[0] as f64, sizes[1] as f64);
+            assert!((large - small).abs() / small < 0.05, "{op}/{side:?}: {sizes:?}");
+        }
+    }
+
+    /// The same on the real data: nearest and coverage with ex-rna (9.9 M rows) as df2, overlap
+    /// 8-7. Run with `cargo test --lib task_plan_is_small_on_real_data -- --ignored` (needs
+    /// `~/bench_data/databio-8p`, or `BIO_BENCH_DATA` pointing at it).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs the databio-8p data"]
+    async fn task_plan_is_small_on_real_data() {
+        let root = std::env::var("BIO_BENCH_DATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from(std::env::var("HOME").unwrap()).join("bench_data/databio-8p"));
+        let (anno, rna) = (root.join("ex-anno"), root.join("ex-rna"));
+        let tmp = tempfile::tempdir().unwrap();
+        for (op, df1, df2) in [("nearest", &anno, &rna), ("coverage", &anno, &rna), ("overlap", &rna, &anno)] {
+            let (payload, side) = payload(op, &df1.to_string_lossy(), &df2.to_string_lossy(), OverlapSide::Smaller);
+            let bytes = encoded_plan_bytes(payload, side, tmp.path()).await;
+            eprintln!("{op}: task plan of {bytes} bytes");
+            assert!(bytes < 64 * 1024, "{op}: task plan of {bytes} bytes");
+        }
     }
 }

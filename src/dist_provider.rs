@@ -28,8 +28,8 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::prelude::{CsvReadOptions, ParquetReadOptions, SessionContext as DFSessionContext};
 use datafusion_bio_function_ranges::{
-    BioSessionExt, FilterOp, IntervalJoinExec, MergeProvider, NearestProvider, OverlapProvider,
-    SubtractProvider,
+    BioSessionExt, CountOverlapsProvider, FilterOp, IntervalJoinExec, MergeProvider, NearestProvider,
+    OverlapProvider, SubtractProvider,
 };
 
 use crate::bio_phys_codec::recompute_with_children;
@@ -37,11 +37,9 @@ use crate::dist_options::OverlapSide;
 use crate::indexed_probe::{IndexedProbeExec, ProbeOp};
 use crate::row_range::{row_range_scan, table_rows};
 
-use crate::broadcast::check_broadcast_fits;
-use crate::coverage_node::DistCoverageProvider;
 use crate::dist_payload::{Cols, DistPayload, DistQuery, TableRef};
 use crate::result_sink::{normalized_columns, result_mode_schema, ResultSinkExec};
-use crate::runner::{bio_session_config, grpc_max_message_bytes};
+use crate::runner::bio_session_config;
 
 pub struct DistBioProvider {
     inner: Arc<dyn TableProvider>,
@@ -63,6 +61,40 @@ impl DistBioProvider {
 
     pub fn query(&self) -> &DistQuery {
         &self.query
+    }
+
+    /// nearest or coverage in one stage (`indexed_probe.rs`): `indexed` (df2 of the scenario) is
+    /// the index, its scan the node's template (only the interval columns when `intervals_only`:
+    /// coverage keeps no rows); `probe` is read in P equal parts.
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_indexed(
+        &self,
+        state: &dyn Session,
+        op: ProbeOp,
+        indexed: &TableRef,
+        indexed_cols: &Cols,
+        probe: &TableRef,
+        probe_cols: &Cols,
+        intervals_only: bool,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let table = self.session.table(&indexed.name).await?;
+        let table = if intervals_only {
+            table.select_columns(&[&indexed_cols.0, &indexed_cols.1, &indexed_cols.2])?
+        } else {
+            table
+        };
+        let template = table.create_physical_plan().await?;
+        let probe_scan = row_range_scan(probe, state.config().target_partitions(), None).await?;
+        Ok(Arc::new(IndexedProbeExec::for_query(
+            op,
+            &self.query.options,
+            indexed.clone(),
+            indexed_cols.clone(),
+            probe_scan,
+            probe_cols.clone(),
+            self.inner.schema(),
+            template,
+        )?))
     }
 
     /// Overlap in one stage (`indexed_probe.rs`): the indexed side chosen by
@@ -208,14 +240,16 @@ impl DistBioProvider {
                 strict,
                 coverage,
             } => {
+                // Only its schema is used (the plan is `IndexedProbeExec`, see `scan`): the right
+                // table's columns and the coverage/count column.
                 let right_schema = session.table(&right.name).await?.schema().as_arrow().clone();
-                Arc::new(DistCoverageProvider::new(
+                Arc::new(CountOverlapsProvider::new(
                     Arc::clone(&session),
                     left.name.clone(),
-                    right.clone(),
+                    right.name.clone(),
                     right_schema,
-                    lcols.as_tuple(),
-                    rcols.as_tuple(),
+                    lcols.as_vec(),
+                    rcols.as_vec(),
                     if *strict { FilterOp::Strict } else { FilterOp::Weak },
                     *coverage,
                 ))
@@ -427,8 +461,27 @@ impl TableProvider for DistBioProvider {
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let mode = self.query.options.result_mode;
-        let plan = if let DistPayload::Overlap { left, right, cols, strict } = &self.query.payload {
-            let plan = self.scan_overlap(state, left, right, cols, *strict).await?;
+        let indexed = match &self.query.payload {
+            DistPayload::Overlap { left, right, cols, strict } => {
+                Some(self.scan_overlap(state, left, right, cols, *strict).await?)
+            }
+            // The provider's convention: `left` is indexed (df2 of the scenario), `right` probed.
+            DistPayload::Nearest { left, right, lcols, rcols, strict, k, include_overlaps, compute_distance } => {
+                let op = ProbeOp::Nearest {
+                    k: *k,
+                    include_overlaps: *include_overlaps,
+                    compute_distance: *compute_distance,
+                    strict: *strict,
+                };
+                Some(self.scan_indexed(state, op, left, lcols, right, rcols, false).await?)
+            }
+            DistPayload::Coverage { left, right, lcols, rcols, strict, coverage } => {
+                let op = ProbeOp::Coverage { coverage: *coverage, strict: *strict };
+                Some(self.scan_indexed(state, op, left, lcols, right, rcols, true).await?)
+            }
+            _ => None,
+        };
+        let plan = if let Some(plan) = indexed {
             if !mode.is_mode_a() {
                 return project_columns(plan, projection);
             }
@@ -441,11 +494,6 @@ impl TableProvider for DistBioProvider {
             } else {
                 self.inner.scan(state, projection, filters, limit).await?
             };
-            // The broadcast guard: physical planning happens in the scheduler, so the error
-            // reaches the client as a query error instead of hanging the query when tasks
-            // are sent to the executors.
-            let grpc_limit = grpc_max_message_bytes().map_err(DataFusionError::Configuration)?;
-            check_broadcast_fits(&plan, grpc_limit)?;
             if !mode.is_mode_a() {
                 return Ok(plan);
             }

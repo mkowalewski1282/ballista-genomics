@@ -30,9 +30,7 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, PlanProperties, ReplaceChildrenOptions,
 };
-use datafusion_bio_function_ranges::{
-    build_nearest_indexes, FilterOp, MergeExec, NearestExec, SubtractExec,
-};
+use datafusion_bio_function_ranges::{MergeExec, SubtractExec};
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion_proto::physical_plan::{
@@ -42,7 +40,6 @@ use datafusion_proto::physical_plan::{
 use datafusion_proto::protobuf::PhysicalPlanNode;
 
 use crate::codec_io::*;
-use crate::coverage_node::{build_count_overlaps_exec, DistCoverageExec};
 use crate::physical_codec::IntervalJoinPhysicalCodec;
 use crate::dist_options::{IndexMode, ResultMode};
 use crate::dist_payload::{Cols, DistOp, TableRef};
@@ -54,8 +51,8 @@ pub const BIO_PHYS_MAGIC: u32 = 0xD157_0003;
 
 const TAG_MERGE: u8 = 1;
 const TAG_SUBTRACT: u8 = 2;
-const TAG_NEAREST: u8 = 3;
-const TAG_COVERAGE: u8 = 4;
+// Tags 3 and 4 were the nearest and coverage nodes with the indexed table in the plan
+// (replaced by `IndexedProbeExec`, tag 7).
 const TAG_ROW_RANGE_SCAN: u8 = 5;
 const TAG_RESULT_SINK: u8 = 6;
 const TAG_INDEXED_PROBE: u8 = 7;
@@ -193,169 +190,6 @@ fn decode_subtract(
         strict,
         has_extra_cols,
     )
-}
-
-fn filter_op_to_byte(f: &FilterOp) -> u8 {
-    match f {
-        FilterOp::Weak => 0,
-        FilterOp::Strict => 1,
-    }
-}
-
-fn byte_to_filter_op(b: u8) -> Result<FilterOp> {
-    Ok(match b {
-        0 => FilterOp::Weak,
-        1 => FilterOp::Strict,
-        other => {
-            return Err(DataFusionError::Internal(format!(
-                "invalid FilterOp byte: {other}"
-            )));
-        }
-    })
-}
-
-/// The BROADCAST pattern: the index cannot be serialized (a COITree without serde,
-/// private fields), but it is 100% RECONSTRUCTIBLE from `left_batch`. So we send
-/// the input data instead of the result and recompute the index on the executor side -
-/// exactly the same trick as `parse_intervals()` for IntervalJoinExec.
-///
-/// `build_nearest_indexes` is THE SAME function that NearestProvider::scan() used,
-/// so `position` in IntervalRecord points to the same row of the same batch.
-/// We deliberately never name the index type - inference matches it
-/// nominally, so our Cargo.toml needs neither ahash nor coitrees.
-#[allow(clippy::too_many_arguments)]
-fn build_nearest_exec(
-    right: Arc<dyn ExecutionPlan>,
-    schema: datafusion::arrow::datatypes::SchemaRef,
-    left_batch: datafusion::arrow::record_batch::RecordBatch,
-    columns_1: (String, String, String),
-    columns_2: (String, String, String),
-    filter_op: FilterOp,
-    include_overlaps: bool,
-    k: usize,
-    compute_distance: bool,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let indexes = Arc::new(build_nearest_indexes(
-        &left_batch,
-        (&columns_1.0, &columns_1.1, &columns_1.2),
-    )?);
-    let exec = NearestExec {
-        schema: Arc::clone(&schema),
-        left_batch: Arc::new(left_batch),
-        indexes,
-        right: Arc::clone(&right),
-        columns_1: Arc::new(columns_1),
-        columns_2: Arc::new(columns_2),
-        filter_op,
-        include_overlaps,
-        k,
-        compute_distance,
-        cache: placeholder_props(schema),
-    };
-    recompute_with_children(Arc::new(exec), vec![right])
-}
-
-/// The size of the received broadcast payload, logged by the executor that decodes the node.
-/// The genomics-engines-bench orchestrator sums these lines from the executor logs into its
-/// `broadcast_bytes` column.
-fn log_broadcast_decoded(bytes: usize) {
-    tracing::info!("broadcast payload decoded: {bytes} bytes");
-}
-
-fn encode_nearest(n: &NearestExec, buf: &mut Vec<u8>) -> Result<()> {
-    write_magic(buf, BIO_PHYS_MAGIC);
-    write_u8(buf, TAG_NEAREST);
-    write_u8(buf, filter_op_to_byte(&n.filter_op));
-    write_schema(buf, n.schema.as_ref())?;
-    write_cols(buf, n.columns_1.as_ref());
-    write_cols(buf, n.columns_2.as_ref());
-    write_bool(buf, n.include_overlaps);
-    write_u32(buf, n.k as u32);
-    write_bool(buf, n.compute_distance);
-    write_batch_ipc(buf, n.left_batch.as_ref())?;
-    Ok(())
-}
-
-fn decode_nearest(
-    buf: &[u8],
-    pos: &mut usize,
-    inputs: &[Arc<dyn ExecutionPlan>],
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let filter_op = byte_to_filter_op(read_u8(buf, pos)?)?;
-    let schema = read_schema(buf, pos)?;
-    let columns_1 = read_cols(buf, pos)?;
-    let columns_2 = read_cols(buf, pos)?;
-    let include_overlaps = read_bool(buf, pos)?;
-    let k = read_u32(buf, pos)? as usize;
-    let compute_distance = read_bool(buf, pos)?;
-    let payload_start = *pos;
-    let left_batch = read_batch_ipc(buf, pos)?;
-    log_broadcast_decoded(*pos - payload_start);
-    let right = inputs
-        .first()
-        .ok_or_else(|| DataFusionError::Internal("NearestExec: missing input".into()))?
-        .clone();
-    build_nearest_exec(
-        right,
-        schema,
-        left_batch,
-        columns_1,
-        columns_2,
-        filter_op,
-        include_overlaps,
-        k,
-        compute_distance,
-    )
-}
-
-fn encode_coverage(c: &DistCoverageExec, buf: &mut Vec<u8>) -> Result<()> {
-    write_magic(buf, BIO_PHYS_MAGIC);
-    write_u8(buf, TAG_COVERAGE);
-    write_u8(buf, filter_op_to_byte(&c.filter_op));
-    write_schema(buf, c.inner.schema().as_ref())?;
-    // columns_1 and the coverage flag do NOT EXIST in CountOverlapsExec - that is
-    // exactly why our carrier node exists (see coverage_node.rs).
-    write_cols(buf, c.columns_1.as_ref());
-    write_cols(buf, c.columns_2.as_ref());
-    write_bool(buf, c.coverage);
-    write_batch_ipc(buf, c.left_batch.as_ref())?;
-    Ok(())
-}
-
-fn decode_coverage(
-    buf: &[u8],
-    pos: &mut usize,
-    inputs: &[Arc<dyn ExecutionPlan>],
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let filter_op = byte_to_filter_op(read_u8(buf, pos)?)?;
-    let schema = read_schema(buf, pos)?;
-    let columns_1 = read_cols(buf, pos)?;
-    let columns_2 = read_cols(buf, pos)?;
-    let coverage = read_bool(buf, pos)?;
-    let payload_start = *pos;
-    let left_batch = read_batch_ipc(buf, pos)?;
-    log_broadcast_decoded(*pos - payload_start);
-    let right = inputs
-        .first()
-        .ok_or_else(|| DataFusionError::Internal("DistCoverageExec: missing input".into()))?
-        .clone();
-    let inner = build_count_overlaps_exec(
-        right,
-        schema,
-        &left_batch,
-        &columns_1,
-        columns_2.clone(),
-        filter_op.clone(),
-        coverage,
-    )?;
-    Ok(Arc::new(DistCoverageExec {
-        left_batch: Arc::new(left_batch),
-        columns_1: Arc::new(columns_1),
-        columns_2: Arc::new(columns_2),
-        filter_op,
-        coverage,
-        inner,
-    }))
 }
 
 fn encode_merge(m: &MergeExec, buf: &mut Vec<u8>) -> Result<()> {
@@ -609,12 +443,6 @@ impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
         if let Some(sx) = node.downcast_ref::<SubtractExec>() {
             return encode_subtract(sx, buf);
         }
-        if let Some(n) = node.downcast_ref::<NearestExec>() {
-            return encode_nearest(n, buf);
-        }
-        if let Some(c) = node.downcast_ref::<DistCoverageExec>() {
-            return encode_coverage(c, buf);
-        }
         if let Some(probe) = node.downcast_ref::<IndexedProbeExec>() {
             return encode_indexed_probe(probe, self, buf);
         }
@@ -643,8 +471,6 @@ impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
         match tag {
             TAG_MERGE => decode_merge(buf, &mut pos, inputs),
             TAG_SUBTRACT => decode_subtract(buf, &mut pos, inputs),
-            TAG_NEAREST => decode_nearest(buf, &mut pos, inputs),
-            TAG_COVERAGE => decode_coverage(buf, &mut pos, inputs),
             TAG_ROW_RANGE_SCAN => decode_row_range_scan(buf, &mut pos, registry),
             TAG_RESULT_SINK => decode_result_sink(buf, &mut pos, inputs),
             TAG_INDEXED_PROBE => decode_indexed_probe(self, buf, &mut pos, inputs, registry),

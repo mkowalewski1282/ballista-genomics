@@ -88,7 +88,7 @@ impl Scenario {
                 format!("dist_overlap('df1', {left}, 'df2', {right}, {cols}, 'strict')")
             }
             // The provider's convention, as in coverage: the left table is indexed (and
-            // broadcast), and the result has ONE row per row of the RIGHT table, with the
+            // indexed once), and the result has ONE row per row of the RIGHT table, with the
             // nearest neighbour from the left. pb.nearest(left, right) gives a row per
             // row of the left one - so the sides are swapped: 'df1' (our left) goes in
             // as the right (queried) side, and the _1 columns come from right_*, _2 from left_*.

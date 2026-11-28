@@ -7,11 +7,9 @@
 //! Module map:
 //! - `codec_io`        - binary encoding primitives shared by the codecs
 //! - `bio_phys_codec`  - `BioRangesPhysicalCodec`: serialization of the range-operation nodes
-//! - `broadcast`       - guard of the broadcast payload size against the gRPC limit
 //! - `checksum`        - row-order-independent checksum of a result
 //! - `cli`             - strict flag parsing shared by the binaries
 //! - `cluster`         - codecs and session state shared by the client and the nodes
-//! - `coverage_node`   - `DistCoverageExec`/`DistCoverageProvider`
 //! - `dist_options`    - `DistOptions`: result mode and index options of a query
 //! - `dist_payload`    - `DistOp`, `DistPayload`, `DistQuery`: parameters of the operations
 //! - `dist_provider`   - `DistBioProvider`: a TableProvider wrapping the vendored provider
@@ -28,12 +26,10 @@
 //! - `scenario`        - a benchmark scenario -> SQL in the normalized schema
 
 pub mod bio_phys_codec;
-pub mod broadcast;
 pub mod checksum;
 pub mod cli;
 pub mod cluster;
 pub mod codec_io;
-pub mod coverage_node;
 pub mod dist_options;
 pub mod dist_payload;
 pub mod dist_provider;

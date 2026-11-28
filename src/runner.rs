@@ -64,14 +64,10 @@ pub fn target_partitions() -> std::result::Result<usize, String> {
     }
 }
 
-/// The gRPC message size limit (bytes) of the client, scheduler and executors.
-/// The plan of a stage with a broadcast (nearest, coverage) carries the whole broadcast table.
-/// Ballista 55 encodes the plan separately for each task and sends the tasks assigned to an
-/// executor in one round as a single message (`launch_multi_task`), so the message carries one
-/// copy of the table per such task - at most as many copies as the executor has slots (Ballista
-/// 53: one copy per executor and stage). Ballista's default of 16 MiB does not fit the pairs
-/// 2-7 and 7-0 (the query hung). The orchestrator passes the same value to all cluster
-/// processes and to the client.
+/// The gRPC message size limit (bytes) of the client, scheduler and executors. Task plans
+/// carry no data (a few KB, `indexed_probe.rs`); the limit was raised when nearest and coverage
+/// still carried the indexed table in the plan, and is kept so that all processes agree on it.
+/// The orchestrator passes the same value to all cluster processes and to the client.
 pub const GRPC_MAX_MESSAGE_ENV: &str = "BALLISTA_GRPC_MAX_MESSAGE_BYTES";
 pub const DEFAULT_GRPC_MAX_MESSAGE_BYTES: usize = 512 * 1024 * 1024;
 /// The smallest allowed value - Ballista's default limit; a lower one would break ordinary messages.
@@ -207,17 +203,14 @@ pub fn op_definition(op: DistOp) -> OpSpec {
             title: "dist_subtract, fully distributed (two-sided hash shuffle)",
         },
         DistOp::Nearest => OpSpec {
-            // The BROADCAST pattern, not a hash shuffle: NearestExec does not override
-            // required_input_distribution(), so it does not request repartitioning. The left
-            // (indexed) table travels IN FULL in the plan payload to every
-            // executor, and parallelism comes from partitioning the RIGHT
-            // side. The arguments (k=1, include_overlaps, compute_distance, 'strict')
+            // The indexed probe (indexed_probe.rs): the left (indexed) table is indexed once,
+            // the RIGHT side is read in equal parts, one stage. The arguments (k=1, include_overlaps, compute_distance, 'strict')
             // mirror nearest_local.rs 1:1; 'strict' = 0-based data.
             //
             // ORIENTATION: the result has ONE row per row of the RIGHT table, with the
             // nearest neighbour from the left - the opposite of pb.nearest(A, B), which gives
             // a row per interval of A. Therefore A is the right (queried) side and B the left
-            // (indexed, broadcast) one. The sides used to be swapped, and the agreement test
+            // (indexed) one. The sides used to be swapped, and the agreement test
             // with pb passed by accident (5 x 5 intervals, all distances 0).
             sql: "SELECT * FROM dist_nearest('intervals_b', 'data/parts_b', \
                                              'intervals_a', 'data/parts_a', \
@@ -227,7 +220,7 @@ pub fn op_definition(op: DistOp) -> OpSpec {
                 .to_string(),
             output_csv: "dist_nearest_result.csv",
             explain_txt: "dist_nearest_explain.txt",
-            title: "dist_nearest, fully distributed (broadcast of the left table)",
+            title: "dist_nearest, fully distributed (indexed probe)",
         },
         DistOp::Coverage => OpSpec {
             // REVERSED ARGUMENT CONVENTION (see coverage_local.rs):
@@ -243,7 +236,7 @@ pub fn op_definition(op: DistOp) -> OpSpec {
                 .to_string(),
             output_csv: "dist_coverage_result.csv",
             explain_txt: "dist_coverage_explain.txt",
-            title: "dist_coverage, fully distributed (broadcast + carrier node)",
+            title: "dist_coverage, fully distributed (indexed probe)",
         },
     }
 }

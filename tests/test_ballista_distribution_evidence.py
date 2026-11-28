@@ -175,94 +175,45 @@ def test_subtract_both_source_stages_are_parallel():
 
 
 # --------------------------------------------------------------------------
-# nearest: BROADCAST pattern (parallelism on the right side, no shuffle)
+# nearest, coverage: the indexed probe, no table in the plan
 # --------------------------------------------------------------------------
 
 
-def test_nearest_is_broadcast_not_shuffle():
-    """
-    NearestExec does not override `required_input_distribution()`, so a hash
-    shuffle does NOT occur and should not. The evidence of distribution here is
-    a different pattern: parallelism on the right-table side plus the left table
-    carried in the plan payload.
-    """
-    txt, stages = _explain("nearest")
-    assert "NearestExec" in txt, txt
-    assert not re.search(r"partitioning=Hash\(", txt), (
-        f"nearest should not have a hash shuffle (broadcast pattern):\n{txt}"
+@pytest.mark.parametrize("op", ["nearest", "coverage"])
+def test_operation_runs_on_the_indexed_probe(op):
+    """nearest and coverage (dist_ops, CSV) run as one stage of the indexed probe; the indexed
+    table no longer travels in the plan (no broadcast node, no data in the task)."""
+    txt, stages = _explain(op)
+    assert len(stages) >= 1, txt
+    assert f"IndexedProbeExec: op={op}" in txt, txt
+    for node in ("NearestExec", "DistCoverageExec", "broadcast_rows", "RoundRobinBatch"):
+        assert node not in txt, f"{node} in the plan:\n{txt}"
+
+
+@pytest.mark.parametrize("op", ["nearest", "coverage"])
+def test_nearest_coverage_single_stage_one_build(op, parquet_dirs, tmp_path):
+    """Index mode shared, P = 3: one stage of 3 tasks (probe scan -> indexed probe -> sink), the
+    index of df2 (B: 7 rows) built by exactly one task."""
+    left, right = parquet_dirs
+    txt, stages = _client_explain(
+        ["--op", op, "--left", str(left), "--right", str(right)],
+        tmp_path / f"{op}_explain.txt",
+        BIO_TARGET_PARTITIONS="3", BIO_INDEX_MODE="shared",
     )
+    assert stages == [(stages[0][0], 3)], txt
+    probe = _probe_line(txt)
+    assert _metric(probe, "index_builds") == 1, txt
+    assert _metric(probe, "index_rows") == 7, txt
+    assert "ShuffleReaderExec" not in txt and "RepartitionExec" not in txt, txt
 
 
-def test_nearest_compute_stage_is_parallel():
-    """NearestExec must run on >1 partitions (parallelism from the right side)."""
-    txt, stages = _explain("nearest")
-    assert max(p for _, p in stages) >= 2, (
-        f"NearestExec does not run in parallel:\n{txt}"
-    )
-    assert re.search(r"file_groups=\{2 groups:", txt), (
-        f"the right table should be read as 2 separate file groups:\n{txt}"
-    )
-
-
-def test_nearest_left_table_travels_in_plan_not_as_scan():
-    """
-    Evidence of the BROADCAST: the left (indexed) table does NOT appear in the plan
-    as a separate DataSourceExec; its data travelled inside the physical-plan
-    payload (Arrow IPC), and the executor rebuilt the index from it locally.
-    The left (broadcast) table is B (parts_b), because the result has a row for each
-    row of the RIGHT table, while pb.nearest(A, B) has one for each interval of A;
-    so only the scan of A (parts_a) is visible in the plan.
-    """
-    txt, _ = _explain("nearest")
-    assert "parts_a" in txt, f"no scan of the right table (A):\n{txt}"
-    assert "parts_b" not in txt, (
-        "The left table appears in the plan as a scan - so it is NOT "
-        f"broadcast in the plan payload:\n{txt}"
-    )
-
-
-# --------------------------------------------------------------------------
-# coverage: broadcast + our own carrier node
-# --------------------------------------------------------------------------
-
-
-def test_coverage_uses_carrier_node_with_broadcast():
-    """
-    The plan must contain OUR carrier node with a visible number of broadcast
-    rows. `broadcast_rows` in DisplayAs is deliberate: it is both evidence that
-    the left table travelled in the plan payload and material for judging how
-    close we are to the 16 MB gRPC message limit.
-    """
-    txt, _ = _explain("coverage")
-    assert re.search(r"DistCoverageExec: coverage=true, broadcast_rows=\d+", txt), txt
-
-
-def test_coverage_compute_stage_is_parallel():
-    """The coverage node must run on >1 partitions (parallelism from the source)."""
-    txt, stages = _explain("coverage")
-    assert max(p for _, p in stages) >= 2, txt
-    assert re.search(r"file_groups=\{2 groups:", txt), txt
-
-
-def test_coverage_roundrobin_is_absent():
-    """
-    AN ASSERTION DOCUMENTING A FINDING: `CountOverlapsProvider::scan()` in the vendored
-    code inserts RepartitionExec(RoundRobinBatch), and the static planner of Ballista 53
-    removed from the distributed plan every repartition other than a hash one
-    (ballista-scheduler/src/planner.rs). Our DistCoverageProvider therefore deliberately
-    does not insert it, so the local and distributed plans have the same shape and
-    parallelism comes from partitioning the source.
-
-    Ballista 55 with AQE does not remove such repartitions; they do not appear because the
-    sessions have `datafusion.optimizer.enable_round_robin_repartition = false`
-    (`cluster::bio_ballista_config`: `upgrade_for_ballista()` before the Ballista setters;
-    without it standalone got RoundRobinBatch(4) in front of DistCoverageExec).
-    """
-    txt, _ = _explain("coverage")
-    assert "RoundRobinBatch" not in txt, (
-        f"RoundRobinBatch appeared in the distributed plan - check whether "
-        f"Ballista changed its behaviour:\n{txt}"
-    )
+def test_no_broadcast_symbols_left():
+    """The in-plan broadcast is gone from the sources (its guard, its IPC encoding of the table
+    and the coverage carrier node)."""
+    for path in (BALLISTA_DIR / "src").rglob("*.rs"):
+        text = path.read_text()
+        for symbol in ("check_broadcast_fits", "write_batch_ipc", "DistCoverageExec"):
+            assert symbol not in text, f"{symbol} in {path}"
 
 
 # --------------------------------------------------------------------------

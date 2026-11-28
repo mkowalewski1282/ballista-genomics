@@ -73,7 +73,7 @@ async fn run_scheduler(port: u16, grpc_limit: usize) -> Result<(), Box<dyn Error
         // scheduler silently rejects all `ballista.*` keys coming from the client.
         .with_override_config_producer(Arc::new(|| bio_ballista_config().upgrade_for_ballista()))
         .with_override_session_builder(Arc::new(bio_session_state))
-        // gRPC message size limit of the scheduler server (the broadcast payload travels through it).
+        // gRPC message size limit of the scheduler server (the same value in every process).
         .with_grpc_server_max_decoding_message_size(grpc_limit as u32)
         .with_grpc_server_max_encoding_message_size(grpc_limit as u32);
     config.bind_host = "127.0.0.1".into();
@@ -116,7 +116,7 @@ async fn run_executor(o: ExecutorOpts, grpc_limit: usize) -> Result<(), Box<dyn 
         override_config_producer: Some(config_producer),
         override_logical_codec: o.codecs.then(bio_logical_codec),
         override_physical_codec: o.codecs.then(bio_physical_codec),
-        // gRPC message size limit of the executor server - tasks with the broadcast payload arrive here.
+        // gRPC message size limit of the executor server (the same value in every process).
         grpc_max_decoding_message_size: grpc_limit as u32,
         grpc_max_encoding_message_size: grpc_limit as u32,
         // No memory pool, as in Ballista 53. In 55 `None` means an automatic pool

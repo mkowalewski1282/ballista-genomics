@@ -118,3 +118,32 @@ def test_two_queries_in_one_cluster_do_not_share_index(pairs, pair_expected, tmp
         assert rss[1] <= rss[0] * 1.10, rss
     finally:
         cluster.stop()
+
+
+@pytest.fixture(scope="module")
+def ab_expected(pairs):
+    a, b = pairs["df2_smaller"]
+    return {op: expected(op, a, b) for op in ("nearest", "coverage")}
+
+
+@pytest.mark.parametrize("parts", [2, 3, 4])
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("op", ["nearest", "coverage"])
+def test_nearest_and_coverage_match_polars_bio(op, mode, parts, pairs, ab_expected, tmp_path):
+    """df2 is the indexed side (nearest: the candidates; coverage: the reads)."""
+    left, right = pairs["df2_smaller"]
+    out = tmp_path / f"{op}.parquet"
+    r = run_client(op_args(op, left, right, out), env=env_for(tmp_path / "index", mode, "smaller", parts))
+    check_result(op, r, out, ab_expected[op])
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("op", ["nearest", "coverage"])
+def test_nearest_and_coverage_empty_indexed_side(op, mode, tmp_path):
+    """An empty df2: an index without trees; nearest and coverage as polars-bio (every df1 row,
+    without a neighbour / with coverage 0)."""
+    left = write_parts(FIXTURE_A, tmp_path / "a")
+    right = write_parts([], tmp_path / "b", n_files=1)
+    out = tmp_path / f"{op}.parquet"
+    r = run_client(op_args(op, left, right, out), env=env_for(tmp_path / "index", mode))
+    check_result(op, r, out, expected(op, left, right))

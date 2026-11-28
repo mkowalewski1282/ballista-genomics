@@ -85,12 +85,10 @@ Module map:
 | `index_file`, `index_lock`, `index_registry` | the index file (mapped, no copy), the build-once lock protocol, the per-process registry |
 | `row_range` | `RowRangeParquetSource`, `row_range_scan`: the probe input in P equal parts of rows |
 | `result_sink` | `ResultSinkExec`: result mode A |
-| `coverage_node` | `DistCoverageProvider`, `DistCoverageExec`, `build_count_overlaps_exec` |
 | `logical_codec` | `BioDistLogicalCodec` |
 | `bio_phys_codec` | `BioRangesPhysicalCodec`, `placeholder_props`, `recompute_with_children` |
 | `physical_codec` | `IntervalJoinPhysicalCodec`, `INTERVAL_JOIN_ALGORITHM`, `INTERVAL_JOIN_LOW_MEMORY` |
 | `codec_io` | binary encoding primitives, schema and Arrow IPC helpers, `ipc_len` |
-| `broadcast` | `check_broadcast_fits`, `MESSAGE_SIZE_MARGIN` |
 | `cluster` | session configuration and state shared by all processes, explicit Ballista settings |
 | `runner` | `connect_from_env`, environment variables, the `dist_ops` queries and output |
 | `scenario` | `bench_client` scenario → SQL in a normalized output schema |
@@ -106,7 +104,7 @@ arguments into a `DistPayload` and builds a `DistBioProvider` (`DistBioProvider:
 2. every input table registered in it: a `*.parquet` file or a directory containing `*.parquet`
    files is Parquet, anything else is CSV; a missing path is a planning error naming it;
 3. the vendored provider constructed with these tables (`OverlapProvider`, `MergeProvider`,
-   `SubtractProvider`, `NearestProvider`), or our `DistCoverageProvider` for coverage.
+   `SubtractProvider`, `NearestProvider`, `CountOverlapsProvider` - for coverage only its schema).
 
 `DistBioProvider` exposes the inner provider's schema and keeps the `DistPayload` beside it. The
 private session must use the same configuration as the scheduler's session: it builds the
@@ -173,7 +171,7 @@ Ballista's own nodes (`ShuffleWriterExec`, `ShuffleReaderExec`, ...) go through 
 physical codec; our nodes go through the chain
 
 ```text
-BioRangesPhysicalCodec        magic 0xD1570003 + tag: MergeExec, SubtractExec, NearestExec, DistCoverageExec,
+BioRangesPhysicalCodec        magic 0xD1570003 + tag: MergeExec, SubtractExec,
                                 DataSourceExec with RowRangeParquetSource, ResultSinkExec, IndexedProbeExec
   -> IntervalJoinPhysicalCodec   magic 0xD1570002: IntervalJoinExec (in the overlap template)
        -> BallistaPhysicalExtensionCodec (Ballista's default)
@@ -190,8 +188,6 @@ inputs }`), so each codec writes only the node's own parameters:
 | `IntervalJoinExec` | `on` pairs and the filter expression as `PhysicalExprNode` (`serialize_physical_expr`), the filter's column indices and sides, `join_type`, `partition_mode`, `null_equals_null`, algorithm, low-memory flag | the filter's intermediate schema from the column indices and the input schemas; `ColIntervals` with `parse_intervals` (the function the optimizer rule uses); the node with `IntervalJoinExec::try_new` |
 | `MergeExec` | `strict`, output schema, columns, `min_dist` | struct literal (patch 2) |
 | `SubtractExec` | `strict`, output schema, left and right columns, `left_contig_col_idx`, `has_extra_cols` | struct literal (patch 2) |
-| `NearestExec` | filter op, output schema, both column triples, `include_overlaps`, `k`, `compute_distance`, **the left table as Arrow IPC** | the index with `build_nearest_indexes` (the function `NearestProvider::scan` uses), then the struct literal |
-| `DistCoverageExec` | filter op, output schema, both column triples, `coverage`, **the left table as Arrow IPC** | the inner `CountOverlapsExec` with `build_count_overlaps_exec` (`build_coitree_from_batches` or `build_count_index_from_batches`) |
 
 Details that matter:
 
@@ -227,12 +223,11 @@ With the adaptive planner on, the scheduler plans a job in `TaskManager::submit_
 `DistBioProvider::scan`:
 
 1. overlap: `IndexedProbeExec` over the probe input in P equal parts, with the kernel template
-   planned by the vendored provider ([section 6.1](#61-overlap)); the other operations: the
-   vendored provider's `scan()` (or `DistCoverageProvider::scan`) builds the operation's
-   physical node over scans of the input files, planned by the provider's private session;
-2. `check_broadcast_fits` rejects a broadcast table too large for the gRPC message limit
-   ([section 5](#5-broadcast-of-the-indexed-table-nearest-coverage));
-3. in result mode A, `ResultSinkExec` on top (one row `{rows, checksum}` per partition).
+   planned by the vendored provider ([section 6.1](#61-overlap)); merge and subtract: the
+   vendored provider's `scan()` builds the operation's physical node over scans of the input
+   files, planned by the provider's private session (nearest and coverage: `IndexedProbeExec`
+   as overlap, sections 6.4-6.5);
+2. in result mode A, `ResultSinkExec` on top (one row `{rows, checksum}` per partition).
 
 The scheduler session's physical optimizer then enforces the input distributions the nodes
 declare. In DataFusion 55.2 this is the `EnsureRequirements` rule: `MergeExec` and `SubtractExec`
@@ -257,60 +252,14 @@ keeps only the task's file group, a shuffle reader only the task's partition. Le
 that collapses its input (`CoalescePartitionsExec`, `SortPreservingMergeExec`, an input that
 requires `SinglePartition`) keep the full upstream. This is what the overlap strategy relies on.
 
-## 5. Broadcast of the indexed table (nearest, coverage)
+## 5. No table in the plan
 
-`NearestExec` and `CountOverlapsExec` hold their left (indexed) side in memory instead of having
-it as an input: the vendored providers' `scan()` collects the left table, builds an index from it,
-and puts only the right (queried) side under the node as a child. `NearestExec` keeps the table
-and the index, `CountOverlapsExec` only the index. The index cannot be serialized (a COITree has
-no serde support, and the index types have private fields), but it can be rebuilt from the table.
-So the codec sends the table and the executor rebuilds the index:
-
-1. **Planning (scheduler).** `NearestProvider::scan` (vendored) or `DistCoverageProvider::scan`
-   materializes the left table as one `RecordBatch`. `CountOverlapsProvider::scan` would discard
-   the table after building the index, so coverage uses our `DistCoverageProvider` and
-   `DistCoverageExec`, a transparent decorator over the vendored `CountOverlapsExec` that also
-   keeps the table, its column names and the coverage flag. `DistCoverageExec` delegates
-   properties, distribution requirements, statistics, metrics and execution to the inner node.
-   `DistCoverageProvider::scan` also deliberately leaves out the round-robin `RepartitionExec`
-   the vendored coverage provider inserts, so the parallelism comes from the partitions of the
-   scanned side, as for nearest.
-2. **Guard (scheduler).** `check_broadcast_fits` encodes the table to Arrow IPC once to get its
-   size (`ipc_len`) and fails planning with a `DataFusionError::Plan` when
-   size × `MESSAGE_SIZE_MARGIN` (2) exceeds `BALLISTA_GRPC_MAX_MESSAGE_BYTES`:
-   "broadcast table of N bytes (R rows) x 2 (safety margin) exceeds the gRPC message limit of L
-   bytes". The error reaches the client as a query error. The margin is the number of table copies
-   one `launch_multi_task` message can carry: one per task bound to the executor in a scheduling
-   round, at most its number of slots; the rest of a plan is tens of kilobytes. The guard is
-   therefore exact only for executors with **at most two task slots** (`--concurrent-tasks` ≤ 2;
-   the measurement setup uses 1). With more slots the round-robin binding can put more tasks of
-   the stage into one message, so a table between limit / slots and limit / 2 passes the guard
-   and can still hang the query ([section 8](#8-known-limitations)).
-3. **Task launch (scheduler → executor).** Ballista encodes the plan once per task, so every task
-   carries its own copy of the table, and the message to an executor carries one copy per task in
-   it.
-4. **Decoding (executor).** The codec reads the IPC stream back into one batch, logs
-   `broadcast payload decoded: N bytes`, and rebuilds the index for the task.
-
-Observed sizes (Ballista 55, release binaries): `exons` (438 694 rows, databio pair 1-2) gives a
-payload of 10 544 588 B; `ex-anno` (1 194 285 rows, pair 2-7) gives 28 751 052 B per task. With two
-executors of one slot each and two partitions, a nearest or coverage query decodes the payload
-once on each executor. Costs: the scheduler materializes the table while planning, encodes it once
-for the guard and once more for every task; every task decodes it and builds the index again.
-
-gRPC limits. Ballista's default message limit is 16 MiB, too small for these payloads. One value,
-`BALLISTA_GRPC_MAX_MESSAGE_BYTES` (16 MiB to 4 GiB − 1, default 512 MiB), sets it everywhere:
-
-- client: `ballista.client.grpc_max_message_size` (`with_ballista_grpc_client_max_message_size`
-  in `bio_ballista_config`); the scheduler's gRPC client to the executors takes it from the same
-  configuration through `override_config_producer`;
-- scheduler server: `with_grpc_server_max_decoding_message_size` and
-  `with_grpc_server_max_encoding_message_size`;
-- executor server: `grpc_max_decoding_message_size` and `grpc_max_encoding_message_size`.
-
-All processes must get the same value: the guard runs in the scheduler and checks the scheduler's
-value, and an executor with a smaller limit would hang the query
-([section 8](#8-known-limitations)).
+Earlier versions sent the indexed table of nearest and coverage inside the plan of every task
+(Arrow IPC in the node's codec payload, with a guard against the gRPC message limit). That path
+is removed: nearest and coverage run on `IndexedProbeExec` like overlap
+([section 6.1](#61-overlap)), and a task plan carries only file paths, schemas, row ranges and the
+kernel template - about 7 KB with ex-rna (9.9 M rows) as df2
+(`task_plan_is_small_on_real_data`).
 
 ## 6. Per-operation execution
 
@@ -412,38 +361,18 @@ the executors (2 and 4 of the 6 tasks in this run).
 
 ### 6.4 nearest
 
-`dist_nearest(left, right, ...)` returns one row per row of the **right** (queried) table with its
-nearest interval from the **left** (indexed, broadcast) table. `pb.nearest(df1, df2)` returns one
-row per interval of `df1`, so `bench_client` passes `df2` as the left and `df1` as the right
-table. `NearestExec` declares no input distribution, so there is no shuffle:
-
-```text
-=========SuccessfulStage[stage_id=0, partitions=2]=========
-ShuffleWriterExec: partitioning: UnknownPartitioning(2), metrics=[output_rows=438.7 K, ...]
-  ProjectionExec: expr=[right_contig@3 as chrom_1, ..., left_contig@0 as chrom_2, ..., distance@6 as distance]
-    NearestExec: k=1, include_overlaps=true, compute_distance=true
-      DataSourceExec: file_groups={2 groups: [[.../exons/part-...], ...]}, file_type=parquet
-```
-
-The left table (`ex-anno`) does not appear as a scan: it is inside `NearestExec`'s payload. Each
-executor logged `broadcast payload decoded: 28751052 bytes` once.
+One stage of the indexed probe: df2 of the scenario (the provider's left table) is indexed - its
+rows as one batch and `NearestIntervalIndex` per chromosome (`build_nearest_indexes`, the function
+`NearestProvider::scan` uses), in mode shared written to the index file and mapped (vendor/PATCH.md
+L3); each task runs the unchanged `NearestExec` (`get_nearest_stream`) over its part of df1 with the
+shared index. The side convention and `strict` are those of `scenario.rs`.
 
 ### 6.5 coverage
 
-`dist_coverage(reads, targets, ...)` returns the rows of **targets** with their coverage by
-**reads**; `pb.coverage(df1, df2)` reports the coverage of `df1` by `df2`, so `bench_client`
-passes `df2` as reads (broadcast) and `df1` as targets (scanned):
-
-```text
-=========SuccessfulStage[stage_id=0, partitions=2]=========
-ShuffleWriterExec: partitioning: UnknownPartitioning(2), metrics=[output_rows=438.7 K, ...]
-  ProjectionExec: expr=[contig@0 as chrom, pos_start@1 as start, pos_end@2 as end, coverage@3 as coverage]
-    DistCoverageExec: coverage=true, broadcast_rows=1194285
-      DataSourceExec: file_groups={2 groups: [[.../exons/part-...], ...]}, file_type=parquet
-```
-
-`broadcast_rows` in the node's display is deliberate: it shows in every plan that the table
-travelled inside the node, and how large it is.
+One stage of the indexed probe: df2 is indexed - only its interval columns, as COITrees
+(`build_coitree_from_batches`, coverage) or `CountOverlapIndex` (count) per chromosome
+(L1, L4 when mapped); each task runs the unchanged `CountOverlapsExec` (`get_stream` /
+`get_count_stream`) over its part of df1.
 
 ### 6.6 Sorted results (`dist_ops`)
 
@@ -575,7 +504,7 @@ patches may differ), and how
 to move the patches to a new upstream version. Both patches are candidates for upstream; once
 they are released, the dependency can go back to the published crate. All construction of the
 patched nodes is confined to the `build_*_exec` functions (`src/bio_phys_codec.rs`,
-`src/coverage_node.rs`), so a different upstream API shape (constructors and getters instead of
+`src/indexed_probe.rs`), so a different upstream API shape (constructors and getters instead of
 public fields) changes only those functions.
 
 ## 10. Building
