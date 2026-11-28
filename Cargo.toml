@@ -27,6 +27,11 @@ datafusion-datasource = { version = "=55.2.0", default-features = false }
 # v0.24.0 with the same algorithms - a transitional period) with two visibility patches - see
 # vendor/PATCH.md. Needed by the codecs for the physical nodes of the range operations.
 datafusion-bio-function-ranges = { path = "vendor/datafusion-bio-function-ranges" }
+# The index types of the algorithm crate, named when an index is written to and read from a file:
+# the interval tree (vendored with patches, see [patch.crates-io] below) and the hash map of its
+# trees per chromosome; versions taken from Cargo.lock.
+coitrees = "0.4.0"
+ahash = "0.8.12"
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
 prost = "0.14"

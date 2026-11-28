@@ -27,6 +27,11 @@ with and without it.
   upstream) or in a shared read-only buffer (`Arc<dyn AsRef<[u8]> + Send + Sync>`, an index
   file mapped into memory), and dereferences to `&[IntervalNode]` in both cases. The trees keep
   a `NodeStorage` instead of a `Vec`; their iterators take a slice instead of `&Vec`.
+- `SliceStorage` is public, together with the marker trait `Plain` (types without padding and
+  pointers: `i32`, `u32`, `i64`, `u64`, `usize`, `Interval<usize | u32 | ()>`) and
+  `plain_bytes()` (the bytes of a slice of plain data, no copy), so the arrays of the nearest
+  and count indexes (L3, L4) are kept the same way. `Interval` is `#[repr(C)]` (two `i32` and
+  the metadata - no padding and the same size for the metadata types used).
 - New methods of every tree: `raw_parts()` (node count, interval count, root, height),
   `node_bytes()` (the memory image of the node array, written field by field into zeroed nodes
   so that padding bytes are zeros - a copy, made only when an index file is written), the
@@ -34,7 +39,7 @@ with and without it.
   `node_size()`/`node_align()`; at the crate root `VARIANT` (`"avx"`, `"neon"` or `"basic"`)
   and `node_size()`/`node_align()` of `COITree<T, I>`.
 
-**Where.** `vendor/coitrees/src/{lib.rs, storage.rs, nosimd.rs, avx.rs, neon.rs}`.
+**Where.** `vendor/coitrees/src/{lib.rs, storage.rs, interval.rs, nosimd.rs, avx.rs, neon.rs}`.
 
 **Why it could not be done otherwise.** A `COITree` has private fields, no serialization, and
 is built only from intervals into its own `Vec`. Sharing one built tree between executor
@@ -57,6 +62,69 @@ the dev-dependencies and profiles (see the comment there). The workspace `Cargo.
 crates.io's `coitrees` at the copy (`[patch.crates-io]`). Known upstream issue, unrelated to the
 patch: `AVXCOITreeIterator::size_hint` subtracts with overflow in debug builds (reproduced on
 the pristine 0.4.0); the kernel does not iterate trees.
+
+### L2. `IntervalJoinExec` with a prebuilt build side (overlap)
+
+**What.** `PrebuiltBuildSide` (public; wraps the private `JoinLeftData`: the coitrees tree of
+every join-key hash and the build-side rows) and three ways to get one: built from a stream of
+the left input by `build_prebuilt_build_side()`, put back together from its parts by
+`PrebuiltBuildSide::from_parts(keys, trees, batch)` (after an index file is loaded), and taken
+apart by `parts()`. `IntervalJoinExec::try_new_with_build_side(...)` makes a join in mode
+`CollectLeft` whose `execute()` uses the given build side (through the new
+`OnceFut::ready()`) instead of collecting the left child, which is not executed and only gives
+the schema. `collect_left_input` is split: reading the left child stays in it, the build from
+the stream onwards moves unchanged into `build_left_data`, which `build_prebuilt_build_side`
+calls too - the same code, not a copy, and the join's own hash function
+(`RandomState::default()`, a fixed seed), so the key hashes agree across processes.
+`with_projection`, `with_new_children` and `reset_state` keep the build side; EXPLAIN shows
+`prebuilt_build_rows=N`.
+
+**Where.** `src/physical_planner/joins/interval_join.rs`,
+`src/physical_planner/joins/utils.rs` (`OnceFut::ready`), `src/lib.rs` (re-exports).
+
+**Why it could not be done otherwise.** The build side is private (`JoinLeftData`) and built
+only inside `execute()` from the left child. A join whose build side is built once per query and
+shared by every task - in another process - needs a way to hand the built side to the operator.
+The alternative, our own probing loop, would run different code than polars-bio, and
+performance differences could not be told apart from differences of the architecture.
+
+**Proof that the algorithm is unchanged.** `join_with_prebuilt_side_equals_collect_left`
+(`src/prebuilt_tests.rs`): the join planned by `OverlapProvider` in mode `CollectLeft`, probed
+in 3 partitions, gives the same row multiset as the same join with the build side built by
+`build_prebuilt_build_side`, and as with that build side taken apart and put back together over
+borrowed trees (as after loading an index file).
+
+### L3. `NearestIntervalIndex` over borrowed arrays (nearest)
+
+**What.** The arrays `by_start`, `prefix_max_end` and `by_end` are `coitrees::SliceStorage`
+(owned or borrowed) instead of `Vec`; `from_parts(tree, by_start, prefix_max_end, by_end)` and
+`parts()` (which computes `by_end` if it was not needed yet, so the file has it and a loaded
+index never builds its own copy). The lazy `by_end` uses `to_vec()` of the slice instead of
+`Vec::clone`. The queries are not touched: the arrays dereference to the same slices.
+
+**Where.** `src/nearest_index.rs`.
+
+**Why it could not be done otherwise.** The fields are private and the index is built only from
+records into its own `Vec`s; for ex-rna as the indexed side the arrays are about 360 MB, so a
+copy per executor process would not fit the memory of the validation machine.
+
+**Proof.** `nearest_index_round_trip_answers_like_built` (`src/prebuilt_tests.rs`): the
+unchanged `NearestExec` (k = 1, distances, with and without overlaps) over the indexes put back
+together from their parts over borrowed memory gives the same rows as over the indexes built in
+place.
+
+### L4. `CountOverlapIndex` over borrowed arrays (coverage, count)
+
+**What.** `starts` and `ends` are `coitrees::SliceStorage` instead of `Vec`; `from_parts(starts,
+ends)` and `parts()`. Counting is not touched.
+
+**Where.** `src/interval_tree.rs`.
+
+**Why it could not be done otherwise.** As L3: private fields, built only into its own `Vec`s.
+
+**Proof.** `count_index_round_trip_answers_like_built` (`src/prebuilt_tests.rs`): the unchanged
+`CountOverlapsExec` over the indexes put back together over borrowed memory gives the same rows
+as over the indexes built in place.
 
 # Visibility patches: datafusion-bio-function-ranges
 
@@ -88,8 +156,9 @@ with no change to the interval algorithms; the genomics-engines-bench test
 polars-bio 0.38 (polars-bio's main branch already has DataFusion 55.2 and v0.25.0; there is no
 release yet - it may get v0.26.0, which does not change the ranges crate).
 
-Both patches have the same nature: **zero lines of logic, only the word `pub` and re-exports**.
-The maintenance rule is checked against the clean upstream tag:
+The two visibility patches have the same nature: **zero lines of logic, only the word `pub` and
+re-exports**. The logic patches L2-L4 (above) are the only other differences. The maintenance
+rule is checked against the clean upstream tag:
 
 ```bash
 git clone -q --depth 1 --branch v0.25.0 https://github.com/biodatageeks/datafusion-bio-functions /tmp/dbf
@@ -97,8 +166,9 @@ diff -ru /tmp/dbf/datafusion/bio-function-ranges/src vendor/datafusion-bio-funct
   | grep '^[+-]' | grep -v '^[+-][+-]'
 ```
 
-If anything other than an added `pub`, a re-export or a comment shows up in the output, the
-patch is no longer "clean" and needs a separate decision. To update the vendored copy, the
+If anything other than an added `pub`, a re-export, a comment or a change of L2-L4 (each
+marked `// LOGIC PATCH (ballista-genomics)`) shows up in the output, the copy is no longer
+"clean" and needs a separate decision. To update the vendored copy, the
 patches are the difference between the copy and the clean tag of the previous version
 (`diff -ru -x Cargo.toml`, header paths reduced to `a/`/`b/`), applied with `patch -p1` to the
 new one; the new copy's `Cargo.toml` is expanded by hand with the values from the new tag's

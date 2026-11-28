@@ -42,3 +42,6 @@ pub mod runner;
 pub mod scenario;
 
 pub use dist_payload::{Cols, DistOp, DistPayload, TableRef};
+
+#[cfg(test)]
+mod prebuilt_tests;

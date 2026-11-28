@@ -43,7 +43,12 @@ where
 ///
 /// assert_eq!(some_interval.len(), 23991);
 /// ```
+// LOGIC PATCH (ballista-genomics): `#[repr(C)]` - a fixed layout, so arrays of intervals (the
+// nearest index of datafusion-bio-function-ranges) can be written to an index file and used
+// from mapped memory (storage.rs). For the metadata types used (`usize`, `u32`, `()`) the
+// size is the same as with the default layout.
 #[derive(Clone, Copy, Debug)]
+#[repr(C)]
 pub struct Interval<T>
 where
     T: Clone,

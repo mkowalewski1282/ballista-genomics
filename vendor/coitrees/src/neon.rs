@@ -2,7 +2,7 @@ use std::arch::aarch64::*;
 
 use super::interval::{GenericInterval, IntWithMax, Interval, IntervalTree, SortedQuerent};
 // LOGIC PATCH (ballista-genomics): node storage and export (storage.rs).
-use super::storage::{borrow_nodes, image_bytes, BorrowError, BorrowedParts, NodeStorage, RawParts};
+use super::storage::{borrow_nodes, image_bytes, BorrowError, BorrowedParts, SliceStorage, RawParts};
 use std::mem::{align_of, size_of};
 use std::ptr::addr_of_mut;
 use std::cmp::{max, Ordering};
@@ -292,7 +292,7 @@ where
 {
     // LOGIC PATCH (ballista-genomics): nodes owned or borrowed from a mapped index file
     // (storage.rs); the algorithms see `&[IntervalNode]` either way.
-    nodes: NodeStorage<IntervalNode<T, I>>,
+    nodes: SliceStorage<IntervalNode<T, I>>,
     len: usize,
     root_idx: usize,
     height: usize,
@@ -425,7 +425,7 @@ where
         let (nodes, root_idx, height) = veb_order(nodes);
         NeonCOITree {
             // LOGIC PATCH (ballista-genomics): built nodes are owned, as upstream.
-            nodes: NodeStorage::Owned(nodes),
+            nodes: SliceStorage::Owned(nodes),
             len: n,
             root_idx,
             height,

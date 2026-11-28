@@ -3,6 +3,8 @@ use std::sync::OnceLock;
 
 use ahash::AHashSet;
 use coitrees::{COITree, Interval, IntervalTree};
+// LOGIC PATCH (ballista-genomics): arrays owned or borrowed from a mapped index file.
+use coitrees::SliceStorage;
 
 pub type Position = usize;
 
@@ -20,17 +22,20 @@ struct IntervalMeta {
     position: Position,
 }
 
+// LOGIC PATCH (ballista-genomics): the arrays are `SliceStorage` (owned, or borrowed from a
+// mapped index file) instead of `Vec`; they dereference to the same slices, so every query below
+// is unchanged. See vendor/PATCH.md, "LOGIC PATCHES".
 pub struct NearestIntervalIndex {
     tree: COITree<Position, u32>,
-    by_start: Vec<Interval<Position>>,
+    by_start: SliceStorage<Interval<Position>>,
     /// Eagerly allocated because the k=1 include-overlaps hot path probes it on
     /// every query to find the first deterministic overlap in O(log n).
-    prefix_max_end: Vec<i32>,
+    prefix_max_end: SliceStorage<i32>,
     /// Lazily initialized: only allocated when a non-overlap search is needed.
     /// For the common k=1 include_overlaps=true hot path where most queries
     /// find overlaps via the COITree, this avoids ~24MB per contig of cache
     /// pressure from a sorted copy that would rarely be accessed.
-    by_end: OnceLock<Vec<Interval<Position>>>,
+    by_end: OnceLock<SliceStorage<Interval<Position>>>,
 }
 
 impl std::fmt::Debug for NearestIntervalIndex {
@@ -64,23 +69,56 @@ impl NearestIntervalIndex {
 
         Self {
             tree,
-            by_start,
-            prefix_max_end,
+            // LOGIC PATCH (ballista-genomics): built arrays are owned, as upstream.
+            by_start: SliceStorage::Owned(by_start),
+            prefix_max_end: SliceStorage::Owned(prefix_max_end),
             by_end: OnceLock::new(),
         }
+    }
+
+    /// LOGIC PATCH (ballista-genomics): an index from its parts - the tree and the three arrays
+    /// as `parts()` gives them; `by_end` is given rather than computed, so a loaded index never
+    /// builds its own copy.
+    pub fn from_parts(
+        tree: COITree<Position, u32>,
+        by_start: SliceStorage<Interval<Position>>,
+        prefix_max_end: SliceStorage<i32>,
+        by_end: SliceStorage<Interval<Position>>,
+    ) -> Self {
+        Self {
+            tree,
+            by_start,
+            prefix_max_end,
+            by_end: OnceLock::from(by_end),
+        }
+    }
+
+    /// LOGIC PATCH (ballista-genomics): the parts of the index, for writing it to an index
+    /// file; computes `by_end` if it has not been needed yet.
+    pub fn parts(
+        &self,
+    ) -> (
+        &COITree<Position, u32>,
+        &[Interval<Position>],
+        &[i32],
+        &[Interval<Position>],
+    ) {
+        (&self.tree, &self.by_start, &self.prefix_max_end, self.by_end())
     }
 
     /// Returns the by-end sorted intervals, creating them lazily on first use.
     fn by_end(&self) -> &[Interval<Position>] {
         self.by_end.get_or_init(|| {
-            let mut by_end = self.by_start.clone();
+            // LOGIC PATCH (ballista-genomics): `to_vec` of the slice instead of `Vec::clone`, and
+            // the sorted copy kept as owned storage.
+            let mut by_end = self.by_start.to_vec();
             by_end.sort_by(|a, b| {
                 a.last
                     .cmp(&b.last)
                     .then_with(|| a.first.cmp(&b.first))
                     .then_with(|| a.metadata.cmp(&b.metadata))
             });
-            by_end
+            SliceStorage::Owned(by_end)
         })
     }
 

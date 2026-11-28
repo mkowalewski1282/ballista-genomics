@@ -2,15 +2,17 @@
 // vendor/PATCH.md, "LOGIC PATCHES"). A tree's nodes are held either in an owned `Vec` (as
 // upstream) or in a shared, read-only byte buffer - an index file mapped into memory and used
 // by every task of a process without a copy. The tree algorithms receive the nodes as a slice
-// `&[IntervalNode]` in both cases and are not changed.
+// `&[IntervalNode]` in both cases and are not changed. `SliceStorage` and `Plain` are public:
+// the nearest and count indexes of datafusion-bio-function-ranges keep their arrays the same way.
 
 use std::fmt;
 use std::mem::{align_of, size_of, MaybeUninit};
 use std::ops::Deref;
 use std::sync::Arc;
 
-/// The nodes of a tree: owned (built here) or borrowed from a shared buffer.
-pub(crate) enum NodeStorage<N> {
+/// An array owned (built in this process) or borrowed from a shared buffer; dereferences to a
+/// slice either way.
+pub enum SliceStorage<N> {
     Owned(Vec<N>),
     Borrowed {
         /// Keeps the bytes alive; never written.
@@ -20,34 +22,34 @@ pub(crate) enum NodeStorage<N> {
     },
 }
 
-impl<N> Deref for NodeStorage<N> {
+impl<N> Deref for SliceStorage<N> {
     type Target = [N];
 
     #[inline(always)]
     fn deref(&self) -> &[N] {
         match self {
-            NodeStorage::Owned(nodes) => nodes,
+            SliceStorage::Owned(nodes) => nodes,
             // SAFETY: `borrow_nodes` checked that `len` nodes starting at `ptr` lie inside the
             // buffer and that `ptr` is aligned; `_buf` keeps the buffer alive and immutable.
-            NodeStorage::Borrowed { ptr, len, .. } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
+            SliceStorage::Borrowed { ptr, len, .. } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
         }
     }
 }
 
-impl<N: Clone> Clone for NodeStorage<N> {
+impl<N: Clone> Clone for SliceStorage<N> {
     fn clone(&self) -> Self {
         match self {
-            NodeStorage::Owned(nodes) => NodeStorage::Owned(nodes.clone()),
-            NodeStorage::Borrowed { _buf, ptr, len } => {
-                NodeStorage::Borrowed { _buf: Arc::clone(_buf), ptr: *ptr, len: *len }
+            SliceStorage::Owned(nodes) => SliceStorage::Owned(nodes.clone()),
+            SliceStorage::Borrowed { _buf, ptr, len } => {
+                SliceStorage::Borrowed { _buf: Arc::clone(_buf), ptr: *ptr, len: *len }
             }
         }
     }
 }
 
 // SAFETY: borrowed nodes are only read, and the buffer that holds them is `Send + Sync`.
-unsafe impl<N: Send + Sync> Send for NodeStorage<N> {}
-unsafe impl<N: Send + Sync> Sync for NodeStorage<N> {}
+unsafe impl<N: Send + Sync> Send for SliceStorage<N> {}
+unsafe impl<N: Send + Sync> Sync for SliceStorage<N> {}
 
 /// The shape of a tree next to its node bytes (`node_bytes`): enough to use the bytes as the
 /// tree again (`from_borrowed`).
@@ -100,25 +102,67 @@ impl fmt::Display for BorrowError {
 
 impl std::error::Error for BorrowError {}
 
-/// Borrowed storage over `parts`, after checking bounds, alignment and the root.
-pub(crate) fn borrow_nodes<N>(parts: BorrowedParts) -> Result<NodeStorage<N>, BorrowError> {
-    let bytes: &[u8] = (*parts.buf).as_ref();
+impl<N> SliceStorage<N> {
+    /// `len` values of type `N` at `offset` in `buf`, after checking bounds and alignment.
+    ///
+    /// # Safety
+    /// The bytes must be valid values of `N` (written by `plain_bytes` or `node_bytes` from
+    /// values of the same type on the same platform); `buf` must return the same bytes on every
+    /// call.
+    pub unsafe fn borrow(
+        buf: Arc<dyn AsRef<[u8]> + Send + Sync>,
+        offset: usize,
+        len: usize,
+    ) -> Result<Self, BorrowError> {
+        let bytes: &[u8] = (*buf).as_ref();
+        let needed = len
+            .checked_mul(size_of::<N>())
+            .and_then(|n| n.checked_add(offset))
+            .unwrap_or(usize::MAX);
+        if needed > bytes.len() {
+            return Err(BorrowError::OutOfBounds { needed, available: bytes.len() });
+        }
+        let ptr = bytes[offset..].as_ptr();
+        if (ptr as usize) % align_of::<N>() != 0 {
+            return Err(BorrowError::Misaligned { address: ptr as usize, align: align_of::<N>() });
+        }
+        Ok(SliceStorage::Borrowed { _buf: buf, ptr: ptr as *const N, len })
+    }
+}
+
+/// Borrowed storage of a tree's nodes, after checking bounds, alignment and the root.
+pub(crate) fn borrow_nodes<N>(parts: BorrowedParts) -> Result<SliceStorage<N>, BorrowError> {
     let count = parts.parts.node_count;
-    let needed = count
-        .checked_mul(size_of::<N>())
-        .and_then(|n| n.checked_add(parts.offset))
-        .unwrap_or(usize::MAX);
-    if needed > bytes.len() {
-        return Err(BorrowError::OutOfBounds { needed, available: bytes.len() });
-    }
-    let ptr = bytes[parts.offset..].as_ptr();
-    if (ptr as usize) % align_of::<N>() != 0 {
-        return Err(BorrowError::Misaligned { address: ptr as usize, align: align_of::<N>() });
-    }
     if count > 0 && parts.parts.root_idx >= count {
         return Err(BorrowError::BadRoot { root_idx: parts.parts.root_idx, node_count: count });
     }
-    Ok(NodeStorage::Borrowed { _buf: parts.buf, ptr: ptr as *const N, len: count })
+    // SAFETY: the caller of `from_borrowed` vouches for the bytes being a node image.
+    unsafe { SliceStorage::borrow(parts.buf, parts.offset, count) }
+}
+
+/// Plain data: every byte of a value is part of a field (no padding) and every bit pattern
+/// read back from those bytes is a valid value, so a slice of it can be written as bytes and
+/// borrowed back.
+///
+/// # Safety
+/// Implement only for types with no padding and no pointers.
+pub unsafe trait Plain: Copy + Send + Sync + 'static {}
+
+unsafe impl Plain for i32 {}
+unsafe impl Plain for u32 {}
+unsafe impl Plain for i64 {}
+unsafe impl Plain for u64 {}
+unsafe impl Plain for usize {}
+// `Interval` is `#[repr(C)]` (interval.rs): two `i32` and the metadata, no padding when the
+// metadata is 4 or 8 bytes wide or zero-sized.
+unsafe impl Plain for crate::Interval<usize> {}
+unsafe impl Plain for crate::Interval<u32> {}
+unsafe impl Plain for crate::Interval<()> {}
+
+/// The bytes of a slice of plain data (no copy).
+pub fn plain_bytes<T: Plain>(values: &[T]) -> &[u8] {
+    // SAFETY: `T: Plain` has no padding, so every byte of the slice is initialized.
+    unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values)) }
 }
 
 /// The memory image of `nodes`: each node is written field by field (`image`) into a zeroed

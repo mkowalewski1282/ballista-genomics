@@ -19,7 +19,7 @@ pub use interval::*;
 // LOGIC PATCH (ballista-genomics): node storage owned or borrowed from a mapped index file,
 // and the export of a tree's nodes (storage.rs, vendor/PATCH.md).
 mod storage;
-pub use storage::{BorrowError, BorrowedParts, RawParts};
+pub use storage::{plain_bytes, BorrowError, BorrowedParts, Plain, RawParts, SliceStorage};
 
 mod nosimd;
 pub use nosimd::*;

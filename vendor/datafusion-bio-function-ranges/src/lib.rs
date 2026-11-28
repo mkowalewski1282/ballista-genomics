@@ -27,6 +27,8 @@ pub use physical_planner::BioQueryPlanner;
 pub use physical_planner::IntervalJoinPhysicalOptimizationRule;
 pub use physical_planner::intervals::{ColInterval, ColIntervals, parse as parse_intervals}; // PATCH 1, see ../../PATCH.md
 pub use physical_planner::joins::interval_join::IntervalJoinExec;
+// LOGIC PATCH (ballista-genomics): a build side built before the join, see ../../PATCH.md.
+pub use physical_planner::joins::interval_join::{PrebuiltBuildSide, build_prebuilt_build_side};
 pub use session_context::{Algorithm, BioConfig, BioSessionExt, create_bio_session};
 pub use subtract::{SubtractExec, SubtractProvider}; // PATCH 2, see ../../PATCH.md
 pub use table_function::register_ranges_functions;

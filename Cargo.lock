@@ -654,11 +654,13 @@ dependencies = [
 name = "ballista_genomics"
 version = "0.1.0"
 dependencies = [
+ "ahash",
  "async-trait",
  "ballista",
  "ballista-core",
  "ballista-executor",
  "ballista-scheduler",
+ "coitrees",
  "crc32fast",
  "datafusion",
  "datafusion-bio-function-ranges",

@@ -540,6 +540,14 @@ differ. `bench_client --version-info` prints the values read from the cluster co
 
 ## 9. The vendored algorithm crate
 
+**Logic patches.** Besides the visibility patches below, the vendored crates carry logic
+patches, listed first in `vendor/PATCH.md` ("LOGIC PATCHES (not visibility-only)") and marked
+in the code with `// LOGIC PATCH (ballista-genomics)`: L1 - `coitrees` 0.4.0 vendored with a
+fixed node layout, node storage that may be borrowed from a mapped index file and an export of
+the nodes; L2 - `IntervalJoinExec` accepts a prebuilt build side; L3, L4 - the arrays of
+`NearestIntervalIndex` and `CountOverlapIndex` may be borrowed. None changes an algorithm;
+each has tests comparing the results with and without it.
+
 `vendor/datafusion-bio-function-ranges/` is `datafusion/bio-function-ranges` from tag v0.25.0 of
 [biodatageeks/datafusion-bio-functions](https://github.com/biodatageeks/datafusion-bio-functions)
 (Apache-2.0, BiodataGeeks Team) with two patches that change visibility only:
@@ -553,7 +561,8 @@ differ. `bench_client --version-info` prints the values read from the cluster co
   constructors or getters, so a codec could neither read nor build them.
 
 `vendor/PATCH.md` lists every change, the origin and licence of the copy, the command that checks
-the copy against the clean upstream tag (only `pub`, re-exports and comments may differ), and how
+the copy against the clean upstream tag (only `pub`, re-exports, comments and the marked logic
+patches may differ), and how
 to move the patches to a new upstream version. Both patches are candidates for upstream; once
 they are released, the dependency can go back to the published crate. All construction of the
 patched nodes is confined to the `build_*_exec` functions (`src/bio_phys_codec.rs`,

@@ -18,7 +18,9 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{
     DataFusionError, JoinSide, JoinType, Result, Statistics, internal_err, plan_err, project_schema,
 };
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryPool, MemoryReservation, UnboundedMemoryPool,
+};
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::equivalence::{ProjectionMapping, join_equivalence_properties};
 use datafusion::physical_expr::expressions::CastExpr;
@@ -65,6 +67,84 @@ impl JoinLeftData {
     }
 }
 
+/// LOGIC PATCH (ballista-genomics): the build side of the interval join (the trees per join key
+/// and the build-side rows), built before the join runs - once per query and shared by every
+/// task (see vendor/PATCH.md, "LOGIC PATCHES"). Built by `build_prebuilt_build_side` with the
+/// same code as `collect_left_input`, or put back together from its parts after an index file
+/// is loaded (`from_parts`); used by `IntervalJoinExec::try_new_with_build_side`.
+pub struct PrebuiltBuildSide(Arc<JoinLeftData>);
+
+impl Debug for PrebuiltBuildSide {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PrebuiltBuildSide(rows={})", self.0.batch.num_rows())
+    }
+}
+
+/// LOGIC PATCH (ballista-genomics): a memory reservation outside any task's pool, for a build
+/// side that is built or loaded before the join runs.
+fn unaccounted_reservation(name: &str) -> MemoryReservation {
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    MemoryConsumer::new(name).register(&pool)
+}
+
+impl PrebuiltBuildSide {
+    /// LOGIC PATCH (ballista-genomics): a build side of the coitrees algorithm from its parts:
+    /// the join-key hash and the tree of every key, and the build-side rows the trees point to
+    /// (by row position).
+    pub fn from_parts(keys: Vec<u64>, trees: Vec<coitrees::COITree<Position, u32>>, batch: RecordBatch) -> Self {
+        let hash_map = keys.into_iter().zip(trees).collect();
+        PrebuiltBuildSide(Arc::new(JoinLeftData::new(
+            IntervalJoinAlgorithm::Coitrees(hash_map),
+            batch,
+            unaccounted_reservation("PrebuiltBuildSide"),
+        )))
+    }
+
+    /// LOGIC PATCH (ballista-genomics): the parts of a coitrees build side (keys ascending), for
+    /// writing it to an index file.
+    pub fn parts(&self) -> Result<(Vec<(u64, &coitrees::COITree<Position, u32>)>, &RecordBatch)> {
+        match &self.0.hash_map {
+            IntervalJoinAlgorithm::Coitrees(map) => {
+                let mut trees: Vec<_> = map.iter().map(|(key, tree)| (*key, tree)).collect();
+                trees.sort_unstable_by_key(|(key, _)| *key);
+                Ok((trees, &self.0.batch))
+            }
+            other => internal_err!("PrebuiltBuildSide::parts: only the coitrees algorithm, got {other:?}"),
+        }
+    }
+
+    /// Rows of the build side.
+    pub fn num_rows(&self) -> usize {
+        self.0.batch.num_rows()
+    }
+}
+
+/// LOGIC PATCH (ballista-genomics): the build side of `IntervalJoinExec` in mode `CollectLeft`,
+/// built from a stream of the left input with the code of `collect_left_input`
+/// (`build_left_data`) and the join's hash function (`RandomState::default()`, a fixed seed,
+/// so the key hashes agree across processes).
+pub async fn build_prebuilt_build_side(
+    input: SendableRecordBatchStream,
+    on_left: Vec<PhysicalExprRef>,
+    left_interval: ColInterval,
+    algorithm: Algorithm,
+) -> Result<PrebuiltBuildSide> {
+    let metrics = BuildProbeJoinMetrics::new(0, &ExecutionPlanMetricsSet::new());
+    let schema = input.schema();
+    let data = build_left_data(
+        input,
+        schema,
+        RandomState::default(),
+        on_left,
+        metrics,
+        unaccounted_reservation("PrebuiltBuildSide"),
+        left_interval,
+        algorithm,
+    )
+    .await?;
+    Ok(PrebuiltBuildSide(Arc::new(data)))
+}
+
 #[derive(Debug)]
 pub struct IntervalJoinExec {
     /// left (build) side which gets hashed
@@ -103,6 +183,10 @@ pub struct IntervalJoinExec {
 
     algorithm: Algorithm,
     low_memory: bool,
+
+    /// LOGIC PATCH (ballista-genomics): a build side given by the caller
+    /// (`try_new_with_build_side`); `None` = built from the left child, as upstream.
+    prebuilt: Option<Arc<PrebuiltBuildSide>>,
 }
 
 impl IntervalJoinExec {
@@ -170,7 +254,52 @@ impl IntervalJoinExec {
             cache,
             algorithm,
             low_memory,
+            prebuilt: None,
         })
+    }
+
+    /// LOGIC PATCH (ballista-genomics): a join in mode `CollectLeft` with the build side `build`
+    /// given instead of collected from `left`, which is not executed - it only gives the schema
+    /// of the build-side rows (`build`'s batch must have it). Probing is unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_with_build_side(
+        left: Arc<dyn ExecutionPlan>,
+        right: Arc<dyn ExecutionPlan>,
+        on: JoinOn,
+        filter: Option<JoinFilter>,
+        intervals: ColIntervals,
+        join_type: &JoinType,
+        projection: Option<Vec<usize>>,
+        null_equals_null: bool,
+        algorithm: Algorithm,
+        low_memory: bool,
+        build: Arc<PrebuiltBuildSide>,
+    ) -> Result<Self> {
+        if build.0.batch.schema() != left.schema() {
+            return plan_err!("IntervalJoinExec: the prebuilt build side does not have the left schema");
+        }
+        let mut exec = Self::try_new(
+            left,
+            right,
+            on,
+            filter,
+            intervals,
+            join_type,
+            projection,
+            PartitionMode::CollectLeft,
+            null_equals_null,
+            algorithm,
+            low_memory,
+        )?;
+        exec.prebuilt = Some(build);
+        Ok(exec)
+    }
+
+    /// LOGIC PATCH (ballista-genomics): `exec` (a copy of this join with new children or
+    /// projection) keeps this join's prebuilt build side.
+    fn keep_build_side(&self, mut exec: Self) -> Self {
+        exec.prebuilt = self.prebuilt.clone();
+        exec
     }
 
     /// left (build) side which gets hashed
@@ -241,6 +370,7 @@ impl IntervalJoinExec {
             },
             None => None,
         };
+        // LOGIC PATCH (ballista-genomics): keep the prebuilt build side.
         Self::try_new(
             self.left.clone(),
             self.right.clone(),
@@ -254,6 +384,7 @@ impl IntervalJoinExec {
             self.algorithm,
             self.low_memory,
         )
+        .map(|exec| self.keep_build_side(exec))
     }
 
     /// This function creates the cache object that stores the plan properties such as schema, equivalence properties, ordering, partitioning, etc.
@@ -364,7 +495,12 @@ impl DisplayAs for IntervalJoinExec {
                     display_filter,
                     display_projections,
                     self.algorithm
-                )
+                )?;
+                // LOGIC PATCH (ballista-genomics): show a build side given by the caller.
+                if let Some(build) = &self.prebuilt {
+                    write!(f, ", prebuilt_build_rows={}", build.num_rows())?;
+                }
+                Ok(())
             }
             DisplayFormatType::TreeRender => {
                 let on = self
@@ -440,7 +576,8 @@ impl ExecutionPlan for IntervalJoinExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(IntervalJoinExec::try_new(
+        // LOGIC PATCH (ballista-genomics): keep the prebuilt build side.
+        Ok(Arc::new(self.keep_build_side(IntervalJoinExec::try_new(
             children[0].clone(),
             children[1].clone(),
             self.on.clone(),
@@ -452,7 +589,7 @@ impl ExecutionPlan for IntervalJoinExec {
             self.null_equals_null,
             self.algorithm,
             self.low_memory,
-        )?))
+        )?)))
     }
 
     fn execute(
@@ -479,6 +616,11 @@ impl ExecutionPlan for IntervalJoinExec {
 
         let join_metrics = BuildProbeJoinMetrics::new(partition, &self.metrics);
         let left_fut = match self.mode {
+            // LOGIC PATCH (ballista-genomics): a prebuilt build side replaces collecting the left
+            // input; the left child is not executed.
+            PartitionMode::CollectLeft if self.prebuilt.is_some() => {
+                OnceFut::ready(Arc::clone(&self.prebuilt.as_ref().unwrap().0))
+            }
             PartitionMode::CollectLeft => self.left_fut.once(|| {
                 let reservation =
                     MemoryConsumer::new("HashJoinInput").register(context.memory_pool());
@@ -566,7 +708,8 @@ impl ExecutionPlan for IntervalJoinExec {
     }
 
     fn reset_state(self: Arc<Self>) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(IntervalJoinExec::try_new(
+        // LOGIC PATCH (ballista-genomics): keep the prebuilt build side.
+        Ok(Arc::new(self.keep_build_side(IntervalJoinExec::try_new(
             self.left.clone(),
             self.right.clone(),
             self.on.clone(),
@@ -578,7 +721,7 @@ impl ExecutionPlan for IntervalJoinExec {
             self.null_equals_null,
             self.algorithm,
             self.low_memory,
-        )?))
+        )?)))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -626,6 +769,33 @@ async fn collect_left_input(
     // Depending on partition argument load single partition or whole left side in memory
     let stream = left_input.execute(left_input_partition, context.clone())?;
 
+    build_left_data(
+        stream,
+        schema,
+        random_state,
+        on_left,
+        metrics,
+        reservation,
+        left_interval,
+        algorithm,
+    )
+    .await
+}
+
+/// LOGIC PATCH (ballista-genomics): the build of `collect_left_input` from the stream of the
+/// left input onwards, unchanged, moved into its own function so that
+/// `build_prebuilt_build_side` runs the same code on a stream given by its caller.
+#[allow(clippy::too_many_arguments)]
+async fn build_left_data(
+    stream: SendableRecordBatchStream,
+    schema: SchemaRef,
+    random_state: RandomState,
+    on_left: Vec<PhysicalExprRef>,
+    metrics: BuildProbeJoinMetrics,
+    reservation: MemoryReservation,
+    left_interval: ColInterval,
+    algorithm: Algorithm,
+) -> Result<JoinLeftData> {
     // This operation performs 2 steps at once:
     // 1. creates a [JoinHashMap] of all batches from the stream
     // 2. stores the batches in a vector.
