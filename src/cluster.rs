@@ -9,7 +9,8 @@
 use std::sync::Arc;
 
 use ballista_core::config::{
-    BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK, BALLISTA_SCHEDULER_SHARE_FILE_STATISTICS_CACHE,
+    BALLISTA_COALESCE_ENABLED, BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK,
+    BALLISTA_SCHEDULER_SHARE_FILE_STATISTICS_CACHE,
 };
 use ballista_core::extension::SessionConfigExt;
 use datafusion::error::Result;
@@ -58,6 +59,12 @@ pub const MAX_PARTITIONS_PER_TASK: usize = 1;
 /// (their own `RuntimeEnv`), which this cache does not cover anyway.
 pub const SHARE_FILE_STATISTICS_CACHE: bool = false;
 
+/// The AQE rule that coalesces small shuffle partitions (`ballista.planner.coalesce.enabled`,
+/// off by default in Ballista 55) stays off explicitly: the stage boundaries and partition
+/// counts of the plans here are part of their design (two-phase merge, one-stage indexed
+/// operations).
+pub const COALESCE_PARTITIONS: bool = false;
+
 /// `bio_session_config()` with both codecs registered, the client's gRPC message size limit
 /// (`ballista.client.grpc_max_message_size`) and explicit Ballista 55 settings (AQE, partitions
 /// per task, shared file-statistics cache). This configuration goes to the client and, through
@@ -82,6 +89,7 @@ pub fn bio_ballista_config() -> SessionConfig {
         .with_ballista_adaptive_query_planner(ADAPTIVE_QUERY_PLANNER)
         .set_usize(BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK, MAX_PARTITIONS_PER_TASK)
         .set_bool(BALLISTA_SCHEDULER_SHARE_FILE_STATISTICS_CACHE, SHARE_FILE_STATISTICS_CACHE)
+        .set_bool(BALLISTA_COALESCE_ENABLED, COALESCE_PARTITIONS)
 }
 
 /// The bio session state for the given configuration. The scheduler MUST plan on such a

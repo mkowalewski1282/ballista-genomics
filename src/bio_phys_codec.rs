@@ -30,7 +30,6 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, PlanProperties, ReplaceChildrenOptions,
 };
-use datafusion_bio_function_ranges::MergeExec;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion_proto::physical_plan::{
@@ -44,18 +43,21 @@ use crate::physical_codec::IntervalJoinPhysicalCodec;
 use crate::dist_options::{IndexMode, ResultMode};
 use crate::dist_payload::{Cols, DistOp, TableRef};
 use crate::indexed_probe::{IndexedProbeExec, ProbeOp};
+use crate::two_phase_merge::{FinalMergeExec, PartialMergeExec};
 use crate::result_sink::{NormalizedColumns, ResultSinkExec};
 use crate::row_range::{with_row_range, FileRowRange, RowRangeParquetSource};
 
 pub const BIO_PHYS_MAGIC: u32 = 0xD157_0003;
 
-const TAG_MERGE: u8 = 1;
+// Tag 1 was MergeExec in the plan (now built inside `PartialMergeExec`).
 // Tag 2 was SubtractExec (replaced by the streaming subtract of `IndexedProbeExec`).
 // Tags 3 and 4 were the nearest and coverage nodes with the indexed table in the plan
 // (replaced by `IndexedProbeExec`, tag 7).
 const TAG_ROW_RANGE_SCAN: u8 = 5;
 const TAG_RESULT_SINK: u8 = 6;
 const TAG_INDEXED_PROBE: u8 = 7;
+const TAG_PARTIAL_MERGE: u8 = 8;
+const TAG_FINAL_MERGE: u8 = 9;
 
 #[derive(Debug)]
 pub struct BioRangesPhysicalCodec {
@@ -100,48 +102,35 @@ pub fn recompute_with_children(
     )
 }
 
-fn build_merge_exec(
-    input: Arc<dyn ExecutionPlan>,
-    schema: datafusion::arrow::datatypes::SchemaRef,
-    columns: (String, String, String),
-    min_dist: i64,
-    strict: bool,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let exec = MergeExec {
-        schema: Arc::clone(&schema),
-        input: Arc::clone(&input),
-        columns: Arc::new(columns),
-        min_dist,
-        strict,
-        cache: placeholder_props(schema),
-    };
-    recompute_with_children(Arc::new(exec), vec![input])
-}
-
-fn encode_merge(m: &MergeExec, buf: &mut Vec<u8>) -> Result<()> {
+/// `PartialMergeExec`, `FinalMergeExec` (`two_phase_merge.rs`): columns, `min_dist`, `strict`;
+/// the schema follows from the columns, the input is the child.
+fn encode_two_phase_merge(tag: u8, columns: &Cols, min_dist: i64, strict: bool, buf: &mut Vec<u8>) {
     write_magic(buf, BIO_PHYS_MAGIC);
-    write_u8(buf, TAG_MERGE);
-    write_bool(buf, m.strict);
-    write_schema(buf, m.schema.as_ref())?;
-    write_cols(buf, m.columns.as_ref());
-    write_i64(buf, m.min_dist);
-    Ok(())
+    write_u8(buf, tag);
+    write_cols(buf, &columns.as_tuple());
+    write_i64(buf, min_dist);
+    write_bool(buf, strict);
 }
 
-fn decode_merge(
+fn decode_two_phase_merge(
+    tag: u8,
     buf: &[u8],
     pos: &mut usize,
     inputs: &[Arc<dyn ExecutionPlan>],
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let strict = read_bool(buf, pos)?;
-    let schema = read_schema(buf, pos)?;
-    let columns = read_cols(buf, pos)?;
+    let (c, s, e) = read_cols(buf, pos)?;
+    let columns = Cols(c, s, e);
     let min_dist = read_i64(buf, pos)?;
+    let strict = read_bool(buf, pos)?;
     let input = inputs
         .first()
-        .ok_or_else(|| DataFusionError::Internal("MergeExec: missing input".into()))?
+        .ok_or_else(|| DataFusionError::Internal("merge node: missing input".into()))?
         .clone();
-    build_merge_exec(input, schema, columns, min_dist, strict)
+    Ok(if tag == TAG_PARTIAL_MERGE {
+        Arc::new(PartialMergeExec::try_new(input, columns, min_dist, strict)?)
+    } else {
+        Arc::new(FinalMergeExec::try_new(input, columns, min_dist, strict)?)
+    })
 }
 
 /// The probe scan (`row_range.rs`): `datafusion-proto` does not know `RowRangeParquetSource`
@@ -363,8 +352,13 @@ impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
         buf: &mut Vec<u8>,
         proto_converter: &dyn PhysicalProtoConverterExtension,
     ) -> Result<()> {
-        if let Some(m) = node.downcast_ref::<MergeExec>() {
-            return encode_merge(m, buf);
+        if let Some(m) = node.downcast_ref::<PartialMergeExec>() {
+            encode_two_phase_merge(TAG_PARTIAL_MERGE, &m.columns, m.min_dist, m.strict, buf);
+            return Ok(());
+        }
+        if let Some(m) = node.downcast_ref::<FinalMergeExec>() {
+            encode_two_phase_merge(TAG_FINAL_MERGE, &m.columns, m.min_dist, m.strict, buf);
+            return Ok(());
         }
         if let Some(probe) = node.downcast_ref::<IndexedProbeExec>() {
             return encode_indexed_probe(probe, self, buf);
@@ -392,7 +386,7 @@ impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
         let mut pos = 4usize;
         let tag = read_u8(buf, &mut pos)?;
         match tag {
-            TAG_MERGE => decode_merge(buf, &mut pos, inputs),
+            TAG_PARTIAL_MERGE | TAG_FINAL_MERGE => decode_two_phase_merge(tag, buf, &mut pos, inputs),
             TAG_ROW_RANGE_SCAN => decode_row_range_scan(buf, &mut pos, registry),
             TAG_RESULT_SINK => decode_result_sink(buf, &mut pos, inputs),
             TAG_INDEXED_PROBE => decode_indexed_probe(self, buf, &mut pos, inputs, registry),

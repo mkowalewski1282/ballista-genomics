@@ -158,3 +158,13 @@ def test_subtract_matches_polars_bio(mode, parts, pairs, tmp_path):
     out = tmp_path / "subtract.parquet"
     r = run_client(op_args("subtract", left, right, out), env=env_for(tmp_path / "index", mode, "smaller", parts))
     check_result("subtract", r, out, expected("subtract", left, right))
+
+
+@pytest.mark.parametrize("parts", [2, 3, 4])
+def test_merge_matches_polars_bio(parts, pairs, tmp_path):
+    """Two phases: each task merges its equal part, one pass glues the seams (A has overlapping
+    chr1 intervals in different files and parts)."""
+    left, _ = pairs["df2_smaller"]
+    out = tmp_path / "merge.parquet"
+    r = run_client(op_args("merge", left, None, out), env=env_for(tmp_path / "index", parts=parts))
+    check_result("merge", r, out, expected("merge", left, None))

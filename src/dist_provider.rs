@@ -36,6 +36,7 @@ use crate::bio_phys_codec::recompute_with_children;
 use crate::dist_options::OverlapSide;
 use crate::indexed_probe::{IndexedProbeExec, ProbeOp};
 use crate::row_range::{row_range_scan, table_rows};
+use crate::two_phase_merge::two_phase_merge;
 
 use crate::dist_payload::{Cols, DistPayload, DistQuery, TableRef};
 use crate::result_sink::{normalized_columns, result_mode_schema, ResultSinkExec};
@@ -457,13 +458,15 @@ impl TableProvider for DistBioProvider {
         &self,
         state: &dyn Session,
         projection: Option<&Vec<usize>>,
-        filters: &[Expr],
-        limit: Option<usize>,
+        _filters: &[Expr],
+        _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let mode = self.query.options.result_mode;
-        let indexed = match &self.query.payload {
+        // In result mode A the projection refers to the sink's rows: the operation is planned
+        // whole and the sink goes on top.
+        let plan = match &self.query.payload {
             DistPayload::Overlap { left, right, cols, strict } => {
-                Some(self.scan_overlap(state, left, right, cols, *strict).await?)
+                self.scan_overlap(state, left, right, cols, *strict).await?
             }
             // The provider's convention: `left` is indexed (df2 of the scenario), `right` probed.
             DistPayload::Nearest { left, right, lcols, rcols, strict, k, include_overlaps, compute_distance } => {
@@ -473,37 +476,25 @@ impl TableProvider for DistBioProvider {
                     compute_distance: *compute_distance,
                     strict: *strict,
                 };
-                Some(self.scan_indexed(state, op, left, lcols, right, rcols, false).await?)
+                self.scan_indexed(state, op, left, lcols, right, rcols, false).await?
             }
             DistPayload::Coverage { left, right, lcols, rcols, strict, coverage } => {
                 let op = ProbeOp::Coverage { coverage: *coverage, strict: *strict };
-                Some(self.scan_indexed(state, op, left, lcols, right, rcols, true).await?)
+                self.scan_indexed(state, op, left, lcols, right, rcols, true).await?
+            }
+            DistPayload::Merge { table, cols, min_dist, strict } => {
+                let input = row_range_scan(table, state.config().target_partitions(), None).await?;
+                two_phase_merge(input, cols.clone(), *min_dist, *strict)?
             }
             // Here `left` is df1 (probed, streamed) and `right` df2 (indexed).
             DistPayload::Subtract { left, right, lcols, rcols, strict } => {
                 let op = ProbeOp::Subtract { strict: *strict };
-                Some(self.scan_indexed(state, op, right, rcols, left, lcols, true).await?)
+                self.scan_indexed(state, op, right, rcols, left, lcols, true).await?
             }
-            _ => None,
         };
-        let plan = if let Some(plan) = indexed {
-            if !mode.is_mode_a() {
-                return project_columns(plan, projection);
-            }
-            plan
-        } else {
-            // In result mode A the projection and the limit refer to the sink's rows, not to the
-            // operation's result: the operation is planned whole and the sink goes on top.
-            let plan = if mode.is_mode_a() {
-                self.inner.scan(state, None, filters, None).await?
-            } else {
-                self.inner.scan(state, projection, filters, limit).await?
-            };
-            if !mode.is_mode_a() {
-                return Ok(plan);
-            }
-            plan
-        };
+        if !mode.is_mode_a() {
+            return project_columns(plan, projection);
+        }
         let payload = &self.query.payload;
         let columns = normalized_columns(payload.op(), payload.cols());
         let sink = Arc::new(ResultSinkExec::try_new(plan, payload.op(), mode, columns)?);

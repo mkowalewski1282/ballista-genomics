@@ -78,58 +78,30 @@ def _explain(op: str) -> tuple[str, list[tuple[int, int]]]:
 
 
 # --------------------------------------------------------------------------
-# merge: hash-shuffle pattern (the strongest evidence of distribution)
+# merge: two phases, no shuffle by chromosome
 # --------------------------------------------------------------------------
 
 
-def test_merge_plan_is_split_into_stages():
-    """The plan must be cut into stages; otherwise there was no shuffle at all."""
-    txt, stages = _explain("merge")
-    assert len(stages) >= 2, f"merge ran in a single stage:\n{txt}"
+def test_merge_two_stages_no_contig_hash(parquet_dirs, tmp_path):
+    """Parquet, P = 3: exactly two stages - the equal parts merged in parallel (3 tasks), then
+    one task gluing the sorted partial results; nothing is hashed by chromosome."""
+    left, _ = parquet_dirs
+    txt, stages = _client_explain(["--op", "merge", "--left", str(left)], tmp_path / "merge_explain.txt",
+                                  BIO_TARGET_PARTITIONS="3")
+    assert [p for _, p in stages] == [3, 1], txt
+    assert not re.search(r"Hash\(\[(chrom|contig)", txt), txt
+    first, second = txt.split("=========SuccessfulStage")[1:]
+    assert "PartialMergeExec" in first and "DataSourceExec" in first and "rows_per_partition=[4, 4, 4]" in first, txt
+    assert "FinalMergeExec" in second and "ResultSinkExec" in second and "DataSourceExec" not in second, txt
 
 
-def test_merge_has_hash_shuffle_on_contig():
-    """
-    The shuffle must be HASH-based ON THE CONTIG COLUMN, not round-robin.
-    This is a necessary condition for correctness: rows of the same chromosome
-    must land in the same partition so that MergeExec can merge them.
-    """
+def test_merge_runs_in_two_phases():
+    """merge (dist_ops, CSV): the inputs are read once, by the partial merges; no MergeExec node
+    and no hash shuffle."""
     txt, _ = _explain("merge")
-    assert re.search(r"ShuffleWriterExec: partitioning=Hash\(\[chrom", txt), txt
-
-
-def test_merge_operator_reads_from_network():
-    """
-    MergeExec must have ShuffleReaderExec as its source, i.e. consume data
-    FROM THE NETWORK (from another stage), not from a local file scan.
-    """
-    txt, _ = _explain("merge")
-    assert "MergeExec" in txt, txt
-    merge_pos = txt.index("MergeExec")
-    after = txt[merge_pos:]
-    assert "ShuffleReaderExec" in after, (
-        f"MergeExec does not read from ShuffleReaderExec - no real shuffle:\n{txt}"
-    )
-    assert HASH_READER_RE.search(after), after
-
-
-def test_merge_source_stage_is_parallel():
-    """
-    The source stage must have >1 partitions, and the scan must see both input
-    files as separate groups. Without this the correctness test (overlapping
-    gene_A1/gene_A2 in different files) would not test distribution.
-    """
-    txt, stages = _explain("merge")
-    assert stages[0][1] >= 2, f"source stage is not parallel:\n{txt}"
-    assert re.search(r"file_groups=\{2 groups:", txt), (
-        f"both parts_a/ files should be read as separate groups:\n{txt}"
-    )
-
-
-def test_merge_compute_stage_is_parallel():
-    """The stage that runs MergeExec must have >1 partitions."""
-    txt, stages = _explain("merge")
-    assert max(p for _, p in stages) > 1, f"all stages have a single partition:\n{txt}"
+    assert "PartialMergeExec" in txt and "FinalMergeExec" in txt, txt
+    nodes = [line.strip().split(":")[0] for line in txt.splitlines()]
+    assert "MergeExec" not in nodes and not HASH_READER_RE.search(txt), txt
 
 
 # --------------------------------------------------------------------------

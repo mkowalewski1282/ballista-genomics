@@ -107,7 +107,16 @@ fn parse_merge(args: &[Expr]) -> Result<DistPayload> {
             expect_string_literal(args, 3, "dist_merge")?,
             expect_string_literal(args, 4, "dist_merge")?,
         ),
-        min_dist: expect_i64_literal(args, 5, "dist_merge")?,
+        min_dist: {
+            // Two-phase merge (two_phase_merge.rs) equals a single pass only for min_dist >= 0.
+            let min_dist = expect_i64_literal(args, 5, "dist_merge")?;
+            if min_dist < 0 {
+                return Err(DataFusionError::Plan(format!(
+                    "dist_merge(): min_dist must be >= 0, got {min_dist}"
+                )));
+            }
+            min_dist
+        },
         strict: expect_filter_mode(args, 6, "dist_merge")?,
     })
 }
@@ -292,6 +301,14 @@ mod tests {
     fn strict_and_weak_are_parsed() {
         assert!(matches!(parse_merge(&merge_args(Some("strict"))).unwrap(), DistPayload::Merge { strict: true, .. }));
         assert!(matches!(parse_merge(&merge_args(Some("weak"))).unwrap(), DistPayload::Merge { strict: false, .. }));
+    }
+
+    #[test]
+    fn negative_min_dist_rejected() {
+        let mut args = merge_args(Some("strict"));
+        args[5] = lit(-1i64);
+        let err = parse_merge(&args).unwrap_err().to_string();
+        assert!(err.contains("min_dist"), "{err}");
     }
 
     #[test]
