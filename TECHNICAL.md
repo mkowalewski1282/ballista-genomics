@@ -640,11 +640,11 @@ mapping; "yes" names the copy and why it is needed. Paths under `vendor/` are ab
 | overlap result columns | `ranges/physical_planner/joins/interval_join.rs:1628`, `:1631` | yes | `take` of the matching rows of both sides: the result rows are new |
 | nearest result columns | `ranges/nearest.rs:456`, `:463` | yes | `take` of the indexed and the probe rows |
 | coverage result columns | `ranges/interval_tree.rs:281` | no (probe columns) | the probe columns are reused, only the count column is new |
-| subtract: probe coordinates | `src/streaming_subtract.rs:73`, `:79` | no (Utf8 / Utf8View / LargeUtf8, `Int32`) | read where they lie with the kernels' `get_join_col_arrays`; `Int64` or unsigned coordinates (e.g. inferred from CSV) are narrowed to `i32`, a copy per batch |
-| subtract result columns | `src/streaming_subtract.rs:148` | yes | the pieces of df1 rows are new rows: new start/end, `take` of the other columns |
-| merge phase 1: part → merged intervals (`PartialMergeExec`) | `src/two_phase_merge.rs:182`, `ranges/grouped_stream.rs:94` | yes | the kernel collects the part's coordinates per chromosome and sorts them; the merged intervals are new rows |
-| merge: partial results → phase 2 | `src/two_phase_merge.rs:63` | yes (shuffle) | the partial results cross tasks: shuffle file (Arrow IPC, uncompressed) and `SortPreservingMergeExec`; the only data merge exchanges |
-| merge phase 2: glue (`FinalMergeExec`) | `src/two_phase_merge.rs:256` | yes | the glued intervals are new rows (merge's result) |
+| subtract: probe coordinates | `src/streaming_subtract.rs:83`, `:73`, `:74` | no (Utf8 / Utf8View / LargeUtf8, `Int32`) | read where they lie with the kernels' `get_join_col_arrays`; `Int64` or unsigned coordinates (e.g. inferred from CSV) are narrowed to `i32`, a copy per batch |
+| subtract result columns | `src/streaming_subtract.rs:151` | yes | the pieces of df1 rows are new rows: new start/end, `take` of the other columns |
+| merge phase 1: part → merged intervals (`PartialMergeExec`) | `src/two_phase_merge.rs:187`, `ranges/grouped_stream.rs:94` | yes | the kernel collects the part's coordinates per chromosome and sorts them; the merged intervals are new rows |
+| merge: partial results → phase 2 | `src/two_phase_merge.rs:68` | yes (shuffle) | the partial results cross tasks: shuffle file (Arrow IPC, uncompressed) and `SortPreservingMergeExec`; the only data merge exchanges |
+| merge phase 2: glue (`FinalMergeExec`) | `src/two_phase_merge.rs:261` | yes | the glued intervals are new rows (merge's result) |
 | result → sink (`ResultSinkExec`, mode A) | `src/result_sink.rs:105`, `:234` | no (mode `count`); yes (mode `checksum`) | key columns selected by `Arc`; in mode `count` only their lengths are read. Mode `checksum` turns every key column into per-row codes (`src/checksum.rs:65`; chromosomes cast to Utf8 at `:112`, coordinates to `Int64` at `:126`), new vectors per batch |
 | sink → client (mode A) | Ballista shuffle writer, Flight `do_get` | yes (one row per task) | `{rows, checksum}` of each task: 16 bytes per task cross processes |
 | result → client (mode `full`) | Ballista shuffle writer, Flight `do_get` | yes | every result row crosses processes (IPC file, then `do_get` with LZ4, [section 7](#7-ballista-55-configuration)) |
