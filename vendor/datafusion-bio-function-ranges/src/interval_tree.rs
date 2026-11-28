@@ -42,15 +42,22 @@ impl CountOverlapIndex {
 
         // LOGIC PATCH (ballista-genomics): built arrays are owned, as upstream.
         Self {
-            starts: SliceStorage::Owned(starts),
-            ends: SliceStorage::Owned(ends),
+            starts: SliceStorage::owned(starts),
+            ends: SliceStorage::owned(ends),
         }
     }
 
     /// LOGIC PATCH (ballista-genomics): an index from its two sorted arrays, as `parts()`
-    /// gives them.
-    pub fn from_parts(starts: SliceStorage<i32>, ends: SliceStorage<i32>) -> Self {
-        Self { starts, ends }
+    /// gives them (one start and one end per interval).
+    pub fn from_parts(starts: SliceStorage<i32>, ends: SliceStorage<i32>) -> Result<Self> {
+        if starts.len() != ends.len() {
+            return datafusion::common::exec_err!(
+                "CountOverlapIndex::from_parts: {} starts but {} ends",
+                starts.len(),
+                ends.len()
+            );
+        }
+        Ok(Self { starts, ends })
     }
 
     /// LOGIC PATCH (ballista-genomics): the sorted interval starts and ends, for writing the

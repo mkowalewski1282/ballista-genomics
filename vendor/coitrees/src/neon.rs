@@ -2,7 +2,7 @@ use std::arch::aarch64::*;
 
 use super::interval::{GenericInterval, IntWithMax, Interval, IntervalTree, SortedQuerent};
 // LOGIC PATCH (ballista-genomics): node storage and export (storage.rs).
-use super::storage::{borrow_nodes, image_bytes, BorrowError, BorrowedParts, SliceStorage, RawParts};
+use super::storage::{borrow_nodes, image_bytes, BorrowError, BorrowedParts, Plain, RawParts, SliceStorage};
 use std::mem::{align_of, size_of};
 use std::ptr::addr_of_mut;
 use std::cmp::{max, Ordering};
@@ -358,7 +358,12 @@ where
     }
 
     /// The memory image of the node array (padding zeroed), `node_size()` bytes per node.
-    pub fn node_bytes(&self) -> Vec<u8> {
+    /// `T` and `I` must be plain data, so the field values themselves have no padding.
+    pub fn node_bytes(&self) -> Vec<u8>
+    where
+        T: Plain,
+        I: Plain,
+    {
         image_bytes(&self.nodes, |node, p| unsafe {
             addr_of_mut!((*p).firsts).write(node.firsts);
             addr_of_mut!((*p).lasts).write(node.lasts);
@@ -425,7 +430,7 @@ where
         let (nodes, root_idx, height) = veb_order(nodes);
         NeonCOITree {
             // LOGIC PATCH (ballista-genomics): built nodes are owned, as upstream.
-            nodes: SliceStorage::Owned(nodes),
+            nodes: SliceStorage::owned(nodes),
             len: n,
             root_idx,
             height,

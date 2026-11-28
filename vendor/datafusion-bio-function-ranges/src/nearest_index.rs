@@ -70,27 +70,36 @@ impl NearestIntervalIndex {
         Self {
             tree,
             // LOGIC PATCH (ballista-genomics): built arrays are owned, as upstream.
-            by_start: SliceStorage::Owned(by_start),
-            prefix_max_end: SliceStorage::Owned(prefix_max_end),
+            by_start: SliceStorage::owned(by_start),
+            prefix_max_end: SliceStorage::owned(prefix_max_end),
             by_end: OnceLock::new(),
         }
     }
 
     /// LOGIC PATCH (ballista-genomics): an index from its parts - the tree and the three arrays
     /// as `parts()` gives them; `by_end` is given rather than computed, so a loaded index never
-    /// builds its own copy.
+    /// builds its own copy. The parts must describe the same intervals (equal lengths).
     pub fn from_parts(
         tree: COITree<Position, u32>,
         by_start: SliceStorage<Interval<Position>>,
         prefix_max_end: SliceStorage<i32>,
         by_end: SliceStorage<Interval<Position>>,
-    ) -> Self {
-        Self {
+    ) -> datafusion::common::Result<Self> {
+        let n = by_start.len();
+        if prefix_max_end.len() != n || by_end.len() != n || tree.len() != n {
+            return datafusion::common::exec_err!(
+                "NearestIntervalIndex::from_parts: {n} intervals by start, {} by end, {} prefix maxima, {} in the tree",
+                by_end.len(),
+                prefix_max_end.len(),
+                tree.len()
+            );
+        }
+        Ok(Self {
             tree,
             by_start,
             prefix_max_end,
             by_end: OnceLock::from(by_end),
-        }
+        })
     }
 
     /// LOGIC PATCH (ballista-genomics): the parts of the index, for writing it to an index
@@ -118,7 +127,7 @@ impl NearestIntervalIndex {
                     .then_with(|| a.first.cmp(&b.first))
                     .then_with(|| a.metadata.cmp(&b.metadata))
             });
-            SliceStorage::Owned(by_end)
+            SliceStorage::owned(by_end)
         })
     }
 

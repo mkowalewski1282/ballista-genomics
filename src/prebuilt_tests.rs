@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use ahash::AHashMap;
-use coitrees::{BorrowedParts, COITree, IntWithMax, Plain, SliceStorage};
+use coitrees::{BorrowedParts, COITree, IntWithMax, IntervalTree, Plain, SliceStorage};
 use datafusion::arrow::array::{Int32Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::util::display::array_value_to_string;
@@ -24,8 +24,8 @@ use datafusion_bio_function_ranges::interval_tree::CountOverlapIndex;
 use datafusion_bio_function_ranges::nearest_index::NearestIntervalIndex;
 use datafusion_bio_function_ranges::{
     Algorithm, BioSessionExt, CountOverlapsExec, CountOverlapsIndex, FilterOp, IntervalJoinExec,
-    NearestExec, OverlapProvider, PrebuiltBuildSide, build_count_index_from_batches,
-    build_nearest_indexes, build_prebuilt_build_side,
+    NearestExec, OverlapProvider, PrebuiltBuildSide, build_coitree_from_batches,
+    build_count_index_from_batches, build_nearest_indexes, build_prebuilt_build_side,
 };
 use futures::TryStreamExt;
 
@@ -63,7 +63,7 @@ fn borrowed_slice<T: Plain>(values: &[T]) -> SliceStorage<T> {
 }
 
 /// A copy of `tree` over borrowed node bytes.
-fn borrowed_tree<T: Clone + Copy + Default, I: IntWithMax>(tree: &COITree<T, I>) -> COITree<T, I> {
+fn borrowed_tree<T: Clone + Copy + Default + Plain, I: IntWithMax + Plain>(tree: &COITree<T, I>) -> COITree<T, I> {
     let buf = AlignedBuf::shared(&tree.node_bytes());
     unsafe { COITree::from_borrowed(BorrowedParts { buf, offset: 0, parts: tree.raw_parts() }) }.unwrap()
 }
@@ -217,7 +217,7 @@ async fn join_with_prebuilt_side_equals_collect_left() {
     let (entries, batch) = built.parts().unwrap();
     let keys = entries.iter().map(|(k, _)| *k).collect();
     let trees = entries.iter().map(|(_, t)| borrowed_tree(t)).collect();
-    let loaded = Arc::new(PrebuiltBuildSide::from_parts(keys, trees, batch.clone()));
+    let loaded = Arc::new(PrebuiltBuildSide::from_parts(keys, trees, batch.clone()).unwrap());
 
     for side in [Arc::new(built), loaded] {
         let prebuilt = IntervalJoinExec::try_new_with_build_side(
@@ -239,10 +239,85 @@ async fn join_with_prebuilt_side_equals_collect_left() {
     }
 }
 
+#[tokio::test]
+async fn prebuilt_side_must_match_the_join_algorithm() {
+    let ctx = SessionContext::new_with_bio(crate::runner::bio_session_config());
+    let join = planned_join(&ctx).await;
+    let on_left = join.on.iter().map(|(l, _)| Arc::clone(l)).collect::<Vec<_>>();
+    let input = execute_stream(Arc::clone(&join.left), ctx.task_ctx()).unwrap();
+    let built = Arc::new(
+        build_prebuilt_build_side(input, on_left, join.intervals.left_interval.clone(), Algorithm::Coitrees)
+            .await
+            .unwrap(),
+    );
+    for algorithm in [Algorithm::CoitreesCountOverlaps, Algorithm::CoitreesNearest, Algorithm::Lapper] {
+        let err = IntervalJoinExec::try_new_with_build_side(
+            Arc::new(EmptyExec::new(join.left.schema())),
+            Arc::clone(&join.right),
+            join.on.clone(),
+            join.filter.clone(),
+            join.intervals.clone(),
+            &join.join_type,
+            join.projection.clone(),
+            join.null_equals_null,
+            algorithm,
+            false,
+            Arc::clone(&built),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("algorithm"), "{algorithm:?}: {err}");
+    }
+    // A different left schema than the build side's rows is rejected too, also on a copy of
+    // the join with new children.
+    let narrow = Arc::new(Schema::new(vec![Field::new("contig", DataType::Utf8, false)]));
+    let ok = Arc::new(
+        IntervalJoinExec::try_new_with_build_side(
+            Arc::new(EmptyExec::new(join.left.schema())),
+            Arc::clone(&join.right),
+            join.on.clone(),
+            join.filter.clone(),
+            join.intervals.clone(),
+            &join.join_type,
+            join.projection.clone(),
+            join.null_equals_null,
+            Algorithm::Coitrees,
+            false,
+            Arc::clone(&built),
+        )
+        .unwrap(),
+    );
+    let replaced = recompute_with_children(
+        ok,
+        vec![Arc::new(EmptyExec::new(narrow)), Arc::clone(&join.right)],
+    );
+    assert!(replaced.is_err());
+}
+
+#[test]
+fn from_parts_reject_inconsistent_parts() {
+    let tree: COITree<usize, u32> = COITree::new([coitrees::Interval::new(1, 5, 0usize)].iter());
+    let batch = interval_batch(1, 1);
+    let trees = || vec![borrowed_tree(&tree), borrowed_tree(&tree)];
+    assert!(PrebuiltBuildSide::from_parts(vec![1], trees(), batch.clone()).is_err());
+    assert!(PrebuiltBuildSide::from_parts(vec![7, 7], trees(), batch.clone()).is_err());
+    assert!(PrebuiltBuildSide::from_parts(vec![7, 8], trees(), batch).is_ok());
+    let interval = coitrees::Interval::new(1, 5, 0usize);
+    let nearest = NearestIntervalIndex::from_parts(
+        borrowed_tree(&tree),
+        SliceStorage::owned(vec![interval]),
+        SliceStorage::owned(vec![5, 6]),
+        SliceStorage::owned(vec![interval]),
+    );
+    assert!(nearest.is_err());
+    assert!(CountOverlapIndex::from_parts(SliceStorage::owned(vec![1, 2]), SliceStorage::owned(vec![3])).is_err());
+}
+
 fn nearest_exec(
     left: &RecordBatch,
     indexes: AHashMap<String, NearestIntervalIndex>,
     right: Arc<dyn ExecutionPlan>,
+    k: usize,
     include_overlaps: bool,
 ) -> Arc<dyn ExecutionPlan> {
     let cols = Arc::new(("contig".to_string(), "pos_start".to_string(), "pos_end".to_string()));
@@ -266,7 +341,7 @@ fn nearest_exec(
         columns_2: cols,
         filter_op: FilterOp::Strict,
         include_overlaps,
-        k: 1,
+        k,
         compute_distance: true,
         cache: placeholder_props(schema),
     };
@@ -290,7 +365,8 @@ async fn nearest_index_round_trip_answers_like_built() {
     let ctx = SessionContext::new();
     let left = interval_batch(1_500, 3);
     let right = interval_batch(2_500, 4);
-    for include_overlaps in [true, false] {
+    // k = 1 reads the sorted arrays; k = 3 with overlaps also queries the tree.
+    for (k, include_overlaps) in [(1, true), (1, false), (3, true), (3, false)] {
         let built = build_nearest_indexes(&left, ("contig", "pos_start", "pos_end")).unwrap();
         let loaded = built
             .iter()
@@ -301,30 +377,35 @@ async fn nearest_index_round_trip_answers_like_built() {
                     borrowed_slice(by_start),
                     borrowed_slice(prefix_max_end),
                     borrowed_slice(by_end),
-                );
+                )
+                .unwrap();
                 (contig.clone(), index)
             })
             .collect::<AHashMap<_, _>>();
         let expected = row_multiset(
-            &run_partitions(nearest_exec(&left, built, memory_plan(right.clone(), 3), include_overlaps), ctx.task_ctx())
+            &run_partitions(nearest_exec(&left, built, memory_plan(right.clone(), 3), k, include_overlaps), ctx.task_ctx())
                 .await,
         );
         let got = row_multiset(
-            &run_partitions(nearest_exec(&left, loaded, memory_plan(right.clone(), 3), include_overlaps), ctx.task_ctx())
+            &run_partitions(nearest_exec(&left, loaded, memory_plan(right.clone(), 3), k, include_overlaps), ctx.task_ctx())
                 .await,
         );
         assert!(!expected.is_empty());
-        assert_eq!(got, expected, "include_overlaps={include_overlaps}");
+        assert_eq!(got, expected, "k={k}, include_overlaps={include_overlaps}");
     }
 }
 
 fn count_exec(index: AHashMap<String, CountOverlapIndex>, right: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    overlaps_exec(CountOverlapsIndex::Count(Arc::new(index)), "count", right)
+}
+
+fn overlaps_exec(index: CountOverlapsIndex, column: &str, right: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
     let mut fields: Vec<Field> = right.schema().fields().iter().map(|f| f.as_ref().clone()).collect();
-    fields.push(Field::new("count", DataType::Int64, false));
+    fields.push(Field::new(column, DataType::Int64, false));
     let schema = Arc::new(Schema::new(fields));
     let exec = CountOverlapsExec {
         schema: Arc::clone(&schema),
-        index: CountOverlapsIndex::Count(Arc::new(index)),
+        index,
         right: Arc::clone(&right),
         columns_2: Arc::new(("contig".to_string(), "pos_start".to_string(), "pos_end".to_string())),
         filter_op: FilterOp::Strict,
@@ -343,11 +424,28 @@ async fn count_index_round_trip_answers_like_built() {
         .iter()
         .map(|(contig, index)| {
             let (starts, ends) = index.parts();
-            (contig.clone(), CountOverlapIndex::from_parts(borrowed_slice(starts), borrowed_slice(ends)))
+            (contig.clone(), CountOverlapIndex::from_parts(borrowed_slice(starts), borrowed_slice(ends)).unwrap())
         })
         .collect::<AHashMap<_, _>>();
     let expected = row_multiset(&run_partitions(count_exec(built, memory_plan(right.clone(), 3)), ctx.task_ctx()).await);
     let got = row_multiset(&run_partitions(count_exec(loaded, memory_plan(right, 3)), ctx.task_ctx()).await);
+    assert_eq!(got.len(), 2_500);
+    assert_eq!(got, expected);
+}
+
+#[tokio::test]
+async fn coverage_trees_round_trip_answer_like_built() {
+    let ctx = SessionContext::new();
+    let left = interval_batch(1_500, 7);
+    let right = interval_batch(2_500, 8);
+    let built = build_coitree_from_batches(vec![left], ("contig", "pos_start", "pos_end"), true).unwrap();
+    let loaded = built.iter().map(|(contig, tree)| (contig.clone(), borrowed_tree(tree))).collect();
+    let run = |index| {
+        let plan = overlaps_exec(CountOverlapsIndex::Coverage(Arc::new(index)), "coverage", memory_plan(right.clone(), 3));
+        run_partitions(plan, ctx.task_ctx())
+    };
+    let expected = row_multiset(&run(built).await);
+    let got = row_multiset(&run(loaded).await);
     assert_eq!(got.len(), 2_500);
     assert_eq!(got, expected);
 }

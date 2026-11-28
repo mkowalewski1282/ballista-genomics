@@ -126,7 +126,7 @@ mod borrowed_storage_tests {
             .collect()
     }
 
-    fn load<T: Clone + Copy + Default, I: IntWithMax>(
+    fn load<T: Clone + Copy + Default + Plain, I: IntWithMax + Plain>(
         tree: &COITree<T, I>,
         offset: usize,
     ) -> Result<COITree<T, I>, BorrowError> {
@@ -171,6 +171,17 @@ mod borrowed_storage_tests {
         };
         assert_eq!(all(&borrowed).len(), 10_000);
         assert_eq!(all(&borrowed), all(&owned));
+        // An oracle independent of the tree code: a scan of the intervals (end-inclusive).
+        let input = intervals(10_000, 1);
+        let mut state = 11u64;
+        for _ in 0..200 {
+            let first = next(&mut state, 1_002_000) as i32 - 1_000;
+            let last = first + next(&mut state, 5_000) as i32;
+            let mut naive: Vec<u32> =
+                input.iter().filter(|i| i.first <= last && i.last >= first).map(|i| i.metadata).collect();
+            naive.sort_unstable();
+            assert_eq!(hits(&borrowed, first, last), naive);
+        }
     }
 
     #[test]
@@ -184,7 +195,13 @@ mod borrowed_storage_tests {
         let unit_tree: COITree<(), u32> = COITree::new(unit.iter());
         let wide_loaded = load(&wide_tree, 64).unwrap();
         let unit_loaded = load(&unit_tree, 128).unwrap();
-        for (first, last) in [(0, 10), (500_000, 501_000), (-5, 2_000_000), (999_000, 999_999)] {
+        let mut state = 13u64;
+        let mut queries = vec![(0, 10), (500_000, 501_000), (-5, 2_000_000), (999_000, 999_999)];
+        for _ in 0..100 {
+            let first = next(&mut state, 1_000_000) as i32;
+            queries.push((first, first + next(&mut state, 20_000) as i32));
+        }
+        for (first, last) in queries {
             let collect = |t: &COITree<usize, u32>| {
                 let mut v: Vec<usize> = Vec::new();
                 t.query(first, last, |n| v.push(*n.metadata()));
@@ -210,6 +227,17 @@ mod borrowed_storage_tests {
         let buf: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(AlignedBuf::new(&tree.node_bytes()[..8], 0));
         let short = unsafe { COITree::<u32, u32>::from_borrowed(BorrowedParts { buf, offset: 0, parts: tree.raw_parts() }) };
         assert!(matches!(short, Err(BorrowError::OutOfBounds { .. })));
+        let buf: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(AlignedBuf::new(&tree.node_bytes(), 0));
+        let parts = RawParts { root_idx: tree.raw_parts().node_count, ..tree.raw_parts() };
+        let bad_root = unsafe { COITree::<u32, u32>::from_borrowed(BorrowedParts { buf, offset: 0, parts }) };
+        assert!(matches!(bad_root, Err(BorrowError::BadRoot { .. })));
+    }
+
+    #[test]
+    fn empty_borrow_at_the_end_of_a_buffer_is_fine() {
+        let buf: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(AlignedBuf::new(&[1, 2, 3], 0));
+        let empty = unsafe { SliceStorage::<u64>::borrow(buf, 3, 0) }.unwrap();
+        assert!(empty.is_empty());
     }
 
     #[test]
@@ -230,6 +258,11 @@ mod borrowed_storage_tests {
         assert_eq!(
             (node_size::<u32, u32>(), node_size::<usize, u32>(), node_size::<(), u32>()),
             (128, 160, 96)
+        );
+        #[cfg(all(target_feature = "neon", not(feature = "nosimd")))]
+        assert_eq!(
+            (node_size::<u32, u32>(), node_size::<usize, u32>(), node_size::<(), u32>()),
+            (64, 80, 48)
         );
         #[cfg(not(any(target_feature = "avx2", target_feature = "neon")))]
         assert_eq!(

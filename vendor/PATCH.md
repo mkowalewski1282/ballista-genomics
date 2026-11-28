@@ -23,18 +23,22 @@ with and without it.
   `neon.rs`). In `avx.rs` and `neon.rs` the fields are reordered so that the SIMD lanes come
   first - the order the default (`repr(Rust)`) layout already used - so a node keeps its size
   (AVX: 128, 160 and 96 bytes for metadata `u32`, `usize` and `()`; basic: 24, 32 and 20).
-- `src/storage.rs` (new): `NodeStorage` holds a tree's nodes either in an owned `Vec` (as
-  upstream) or in a shared read-only buffer (`Arc<dyn AsRef<[u8]> + Send + Sync>`, an index
-  file mapped into memory), and dereferences to `&[IntervalNode]` in both cases. The trees keep
-  a `NodeStorage` instead of a `Vec`; their iterators take a slice instead of `&Vec`.
-- `SliceStorage` is public, together with the marker trait `Plain` (types without padding and
-  pointers: `i32`, `u32`, `i64`, `u64`, `usize`, `Interval<usize | u32 | ()>`) and
-  `plain_bytes()` (the bytes of a slice of plain data, no copy), so the arrays of the nearest
-  and count indexes (L3, L4) are kept the same way. `Interval` is `#[repr(C)]` (two `i32` and
-  the metadata - no padding and the same size for the metadata types used).
+- `src/storage.rs` (new): `SliceStorage<T>` holds an array either in an owned `Vec` (as
+  upstream; `SliceStorage::owned`) or in a shared read-only buffer
+  (`Arc<dyn AsRef<[u8]> + Send + Sync>`, an index file mapped into memory), and dereferences to
+  a slice in both cases. Borrowed storage is made only by the `unsafe` `SliceStorage::borrow`,
+  which checks bounds and alignment (the variants are private; an empty array is owned). The
+  trees keep a `SliceStorage` of nodes instead of a `Vec`; their iterators take a slice instead
+  of `&Vec`. `SliceStorage` is public, together with the marker trait `Plain` (types without
+  padding and pointers: `()`, `u16`, `i32`, `u32`, `i64`, `u64`, `usize`,
+  `Interval<usize | u32 | ()>`) and `plain_bytes()` (the bytes of a slice of plain data, no
+  copy), so the arrays of the nearest and count indexes (L3, L4) are kept the same way.
+  `Interval` is `#[repr(C)]` (two `i32` and the metadata - no padding and the same size for the
+  metadata types used).
 - New methods of every tree: `raw_parts()` (node count, interval count, root, height),
   `node_bytes()` (the memory image of the node array, written field by field into zeroed nodes
-  so that padding bytes are zeros - a copy, made only when an index file is written), the
+  so that padding bytes are zeros - a copy, made only when an index file is written; the
+  metadata and index types must be `Plain`), the
   `unsafe` constructor `from_borrowed()` (checks bounds, alignment and the root index), and
   `node_size()`/`node_align()`; at the crate root `VARIANT` (`"avx"`, `"neon"` or `"basic"`)
   and `node_size()`/`node_align()` of `COITree<T, I>`.
@@ -48,9 +52,10 @@ mapped file: a fixed node layout and a node storage that is not a `Vec`.
 
 **Proof that the algorithm is unchanged.** `borrowed_tree_answers_like_owned` (10 000 random
 intervals, 1 000 queries: `query`, `query_count` and `coverage` identical, and the same set of
-all intervals) and `borrowed_trees_of_the_kernel_types_round_trip` (the kernel's
-`COITree<usize, u32>` and `COITree<(), u32>`, an empty and a one-node tree), in
-`vendor/coitrees/src/lib.rs`; run with `cargo test -p coitrees --lib` on the AVX variant and,
+all intervals, also against a scan of the intervals as an oracle independent of the tree code)
+and `borrowed_trees_of_the_kernel_types_round_trip` (the kernel's `COITree<usize, u32>` and
+`COITree<(), u32>`, an empty and a one-node tree), in `vendor/coitrees/src/lib.rs`, with the
+node sizes checked by `node_layout_is_as_compact_as_before` (NEON: 64, 80 and 48 bytes); run with `cargo test -p coitrees --lib` on the AVX variant and,
 with `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=x86-64"`, on the basic
 one. The NEON variant has the same changes but compiles only on aarch64; it is not built on the
 x86_64 machines of this project.
@@ -76,8 +81,17 @@ the schema. `collect_left_input` is split: reading the left child stays in it, t
 the stream onwards moves unchanged into `build_left_data`, which `build_prebuilt_build_side`
 calls too - the same code, not a copy, and the join's own hash function
 (`RandomState::default()`, a fixed seed), so the key hashes agree across processes.
-`with_projection`, `with_new_children` and `reset_state` keep the build side; EXPLAIN shows
-`prebuilt_build_rows=N`.
+`with_projection`, `with_new_children` and `reset_state` keep the build side (and check that the
+new left child still has its schema); EXPLAIN shows `prebuilt_build_rows=N`. The join's
+algorithm must be the one the build side was built for (probing follows the build side), and
+`from_parts` rejects a different number of keys and trees or repeated keys.
+
+Differences of the prebuilt path that do not change results but matter for measurements: the
+build side's memory is not reserved in the task's memory pool (it is built or mapped before
+the join runs, once per process); the join's build metrics (`build_input_rows`,
+`build_input_batches`, `build_mem_used`, `build_time`) stay 0 and its log line reports 0 rows
+(the index build is measured by the code that builds the index); the join's statistics are
+estimated from the stand-in left child (empty).
 
 **Where.** `src/physical_planner/joins/interval_join.rs`,
 `src/physical_planner/joins/utils.rs` (`OnceFut::ready`), `src/lib.rs` (re-exports).
@@ -99,7 +113,7 @@ borrowed trees (as after loading an index file).
 **What.** The arrays `by_start`, `prefix_max_end` and `by_end` are `coitrees::SliceStorage`
 (owned or borrowed) instead of `Vec`; `from_parts(tree, by_start, prefix_max_end, by_end)` and
 `parts()` (which computes `by_end` if it was not needed yet, so the file has it and a loaded
-index never builds its own copy). The lazy `by_end` uses `to_vec()` of the slice instead of
+index never builds its own copy); `from_parts` rejects arrays of different lengths. The lazy `by_end` uses `to_vec()` of the slice instead of
 `Vec::clone`. The queries are not touched: the arrays dereference to the same slices.
 
 **Where.** `src/nearest_index.rs`.
@@ -109,14 +123,14 @@ records into its own `Vec`s; for ex-rna as the indexed side the arrays are about
 copy per executor process would not fit the memory of the validation machine.
 
 **Proof.** `nearest_index_round_trip_answers_like_built` (`src/prebuilt_tests.rs`): the
-unchanged `NearestExec` (k = 1, distances, with and without overlaps) over the indexes put back
-together from their parts over borrowed memory gives the same rows as over the indexes built in
-place.
+unchanged `NearestExec` (k = 1 and k = 3 - the latter also queries the tree -, distances, with
+and without overlaps) over the indexes put back together from their parts over borrowed memory
+gives the same rows as over the indexes built in place.
 
 ### L4. `CountOverlapIndex` over borrowed arrays (coverage, count)
 
 **What.** `starts` and `ends` are `coitrees::SliceStorage` instead of `Vec`; `from_parts(starts,
-ends)` and `parts()`. Counting is not touched.
+ends)` (equal lengths required) and `parts()`. Counting is not touched.
 
 **Where.** `src/interval_tree.rs`.
 
@@ -124,7 +138,8 @@ ends)` and `parts()`. Counting is not touched.
 
 **Proof.** `count_index_round_trip_answers_like_built` (`src/prebuilt_tests.rs`): the unchanged
 `CountOverlapsExec` over the indexes put back together over borrowed memory gives the same rows
-as over the indexes built in place.
+as over the indexes built in place; `coverage_trees_round_trip_answer_like_built` does the same
+for coverage (`COITree<(), u32>` per chromosome, borrowed - L1).
 
 # Visibility patches: datafusion-bio-function-ranges
 

@@ -11,8 +11,18 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 /// An array owned (built in this process) or borrowed from a shared buffer; dereferences to a
-/// slice either way.
-pub enum SliceStorage<N> {
+/// slice either way. Borrowed storage is made only by the checked `borrow`:
+///
+/// ```compile_fail
+/// use std::sync::Arc;
+/// let buf: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(Vec::<u8>::new());
+/// let bad: coitrees::SliceStorage<u32> =
+///     coitrees::SliceStorage::Borrowed { _buf: buf, ptr: 8 as *const u32, len: 1000 };
+/// ```
+pub struct SliceStorage<N>(Inner<N>);
+
+/// Private, so that a borrowed pointer cannot be made without the checks of `borrow`.
+enum Inner<N> {
     Owned(Vec<N>),
     Borrowed {
         /// Keeps the bytes alive; never written.
@@ -22,28 +32,39 @@ pub enum SliceStorage<N> {
     },
 }
 
+impl<N> SliceStorage<N> {
+    /// An owned array (as upstream's `Vec`).
+    pub fn owned(values: Vec<N>) -> Self {
+        SliceStorage(Inner::Owned(values))
+    }
+}
+
+impl<N> From<Vec<N>> for SliceStorage<N> {
+    fn from(values: Vec<N>) -> Self {
+        SliceStorage::owned(values)
+    }
+}
+
 impl<N> Deref for SliceStorage<N> {
     type Target = [N];
 
     #[inline(always)]
     fn deref(&self) -> &[N] {
-        match self {
-            SliceStorage::Owned(nodes) => nodes,
-            // SAFETY: `borrow_nodes` checked that `len` nodes starting at `ptr` lie inside the
+        match &self.0 {
+            Inner::Owned(nodes) => nodes,
+            // SAFETY: `borrow` checked that `len` values starting at `ptr` lie inside the
             // buffer and that `ptr` is aligned; `_buf` keeps the buffer alive and immutable.
-            SliceStorage::Borrowed { ptr, len, .. } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
+            Inner::Borrowed { ptr, len, .. } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
         }
     }
 }
 
 impl<N: Clone> Clone for SliceStorage<N> {
     fn clone(&self) -> Self {
-        match self {
-            SliceStorage::Owned(nodes) => SliceStorage::Owned(nodes.clone()),
-            SliceStorage::Borrowed { _buf, ptr, len } => {
-                SliceStorage::Borrowed { _buf: Arc::clone(_buf), ptr: *ptr, len: *len }
-            }
-        }
+        SliceStorage(match &self.0 {
+            Inner::Owned(nodes) => Inner::Owned(nodes.clone()),
+            Inner::Borrowed { _buf, ptr, len } => Inner::Borrowed { _buf: Arc::clone(_buf), ptr: *ptr, len: *len },
+        })
     }
 }
 
@@ -114,6 +135,11 @@ impl<N> SliceStorage<N> {
         offset: usize,
         len: usize,
     ) -> Result<Self, BorrowError> {
+        if len == 0 {
+            // Nothing to read: no bounds or alignment to check (an empty array may sit at the
+            // very end of a buffer, where the end pointer need not be aligned).
+            return Ok(SliceStorage::owned(Vec::new()));
+        }
         let bytes: &[u8] = (*buf).as_ref();
         let needed = len
             .checked_mul(size_of::<N>())
@@ -126,7 +152,7 @@ impl<N> SliceStorage<N> {
         if (ptr as usize) % align_of::<N>() != 0 {
             return Err(BorrowError::Misaligned { address: ptr as usize, align: align_of::<N>() });
         }
-        Ok(SliceStorage::Borrowed { _buf: buf, ptr: ptr as *const N, len })
+        Ok(SliceStorage(Inner::Borrowed { _buf: buf, ptr: ptr as *const N, len }))
     }
 }
 
@@ -148,6 +174,8 @@ pub(crate) fn borrow_nodes<N>(parts: BorrowedParts) -> Result<SliceStorage<N>, B
 /// Implement only for types with no padding and no pointers.
 pub unsafe trait Plain: Copy + Send + Sync + 'static {}
 
+unsafe impl Plain for () {}
+unsafe impl Plain for u16 {}
 unsafe impl Plain for i32 {}
 unsafe impl Plain for u32 {}
 unsafe impl Plain for i64 {}
@@ -159,7 +187,14 @@ unsafe impl Plain for crate::Interval<usize> {}
 unsafe impl Plain for crate::Interval<u32> {}
 unsafe impl Plain for crate::Interval<()> {}
 
-/// The bytes of a slice of plain data (no copy).
+/// The bytes of a slice of plain data (no copy). A tree's node bytes need plain metadata too -
+/// a tuple has padding:
+///
+/// ```compile_fail
+/// use coitrees::{COITree, Interval, IntervalTree};
+/// let tree: COITree<(u8, u32), u32> = COITree::new([Interval::new(1, 2, (0u8, 0u32))].iter());
+/// let _ = tree.node_bytes();
+/// ```
 pub fn plain_bytes<T: Plain>(values: &[T]) -> &[u8] {
     // SAFETY: `T: Plain` has no padding, so every byte of the slice is initialized.
     unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values)) }
