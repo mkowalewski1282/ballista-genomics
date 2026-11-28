@@ -3,7 +3,7 @@
 //! Phase 1 (`PartialMergeExec`, P tasks): each task merges its equal part of the input
 //! (`row_range.rs`) with the unchanged kernel (`MergeExec` of datafusion-bio-function-ranges,
 //! built inside `execute` - in the plan its `KeyPartitioned` requirement would force a shuffle by
-//! chromosome); its output is sorted by chromosome name and start, declared as the node's output
+//! chromosome); its output is sorted by chromosome name, start and end, declared as the node's output
 //! ordering. Ballista cuts the stage at the `SortPreservingMergeExec` above it.
 //!
 //! Phase 2 (`FinalMergeExec`, one task): one pass over the sorted partial results glues the
@@ -49,12 +49,17 @@ pub fn merge_schema(cols: &Cols) -> SchemaRef {
     ]))
 }
 
-/// Chromosome ascending, start ascending (the order of the kernel's output).
+/// Chromosome, start and end ascending: the order of the kernel's output, and the order in which
+/// its single pass meets the intervals (it sorts a chromosome by `(start, end)`,
+/// `grouped_stream.rs`). Within a chromosome a merged interval with the same start as the
+/// previous one can only follow a zero-length (strict) or inverted (weak) one, so the ends are
+/// non-decreasing there. Without `end`, `SortPreservingMergeExec` would break a tie of starts
+/// between parts by stream index and the seam pass would glue [10, 20) with a later [10, 10).
 fn merge_ordering(schema: &SchemaRef) -> LexOrdering {
     let sort = |i: usize| {
         PhysicalSortExpr::new(Arc::new(Column::new(schema.field(i).name(), i)), SortOptions::default())
     };
-    LexOrdering::new([sort(0), sort(1)]).expect("two sort expressions")
+    LexOrdering::new([sort(0), sort(1), sort(2)]).expect("three sort expressions")
 }
 
 /// Phase 1 + phase 2 over `input` (P partitions): `FinalMerge(SortPreservingMerge(PartialMerge))`.
@@ -384,6 +389,61 @@ mod tests {
         )
         .await;
         assert_eq!(got, rows(&[("chr1", 0, 10, 2), ("chr1", 20, 40, 4), ("chr2", 5, 6, 1)]));
+    }
+
+    /// Raw input rows, one partition per slice (as P row-range parts).
+    fn parts(parts: &[&[(&str, i64, i64)]]) -> Arc<dyn ExecutionPlan> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("contig", DataType::Utf8, false),
+            Field::new("pos_start", DataType::Int64, false),
+            Field::new("pos_end", DataType::Int64, false),
+        ]));
+        let partitions: Vec<Vec<RecordBatch>> = parts
+            .iter()
+            .map(|rows| {
+                vec![RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+                        Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+                        Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+                    ],
+                )
+                .unwrap()]
+            })
+            .collect();
+        DataSourceExec::from_data_source(MemorySourceConfig::try_new(&partitions, schema, None).unwrap())
+    }
+
+    async fn two_phase(input: &[&[(&str, i64, i64)]], min_dist: i64, strict: bool) -> Vec<(String, i64, i64, i64)> {
+        let plan = two_phase_merge(parts(input), cols(), min_dist, strict).unwrap();
+        let batches: Vec<RecordBatch> =
+            plan.execute(0, SessionContext::new().task_ctx()).unwrap().try_collect().await.unwrap();
+        let mut out = Vec::new();
+        for b in &batches {
+            for i in 0..b.num_rows() {
+                out.push((
+                    b.column(0).as_string::<i32>().value(i).to_string(),
+                    b.column(1).as_primitive::<Int64Type>().value(i),
+                    b.column(2).as_primitive::<Int64Type>().value(i),
+                    b.column(3).as_primitive::<Int64Type>().value(i),
+                ));
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn two_phase_breaks_start_ties_by_end() {
+        // The kernel sorts a chromosome by (start, end): in one pass [10, 10) comes before
+        // [10, 20) and, strict with min_dist 0, they stay apart (10 < 10 + 0 is false). The parts'
+        // results must meet in the same order, whichever part each interval is in.
+        let want = rows(&[("chr1", 10, 10, 1), ("chr1", 10, 20, 1)]);
+        assert_eq!(two_phase(&[&[("chr1", 10, 20)], &[("chr1", 10, 10)]], 0, true).await, want);
+        assert_eq!(two_phase(&[&[("chr1", 10, 10)], &[("chr1", 10, 20)]], 0, true).await, want);
+        // Weak: an inverted interval [10, 9] before [10, 20] (10 <= 9 + 0 is false).
+        let want = rows(&[("chr1", 10, 9, 1), ("chr1", 10, 20, 1)]);
+        assert_eq!(two_phase(&[&[("chr1", 10, 20)], &[("chr1", 10, 9)]], 0, false).await, want);
     }
 
     #[tokio::test]

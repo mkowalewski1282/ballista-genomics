@@ -1,7 +1,7 @@
-//! A `PhysicalExtensionCodec` for the range-operation nodes
-//! (`MergeExec`, `SubtractExec`, `NearestExec`, coverage), for the probe scan with row
-//! ranges (`DataSourceExec` with `RowRangeParquetSource`, see `row_range.rs`) and for the
-//! result sink of result mode A (`ResultSinkExec`, see `result_sink.rs`).
+//! A `PhysicalExtensionCodec` for the nodes of this crate - `IndexedProbeExec`
+//! (`indexed_probe.rs`), `PartialMergeExec` and `FinalMergeExec` (`two_phase_merge.rs`), the
+//! result sink of result mode A (`ResultSinkExec`, `result_sink.rs`) - and for the probe scan
+//! with row ranges (`DataSourceExec` with `RowRangeParquetSource`, `row_range.rs`).
 //!
 //! A separate codec, not an extension of `physical_codec.rs`, deliberately: that one is
 //! a VERIFIED artifact (the overlap test depends on it), so

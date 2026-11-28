@@ -15,17 +15,24 @@
 //! bounds narrowed by one under `strict` (as `interval_tree.rs` does), so the hits are exactly
 //! the overlapping intervals - including empty df2 intervals (`rs = re`), which split a df1
 //! interval at `rs` as in polars-bio, and overlapping df2 intervals. The tree is on `i32`; a df1
-//! coordinate outside `i32` is a query error. The other df1 columns follow each fragment's row
-//! (`take`); start and end are `Int64`, as in polars-bio.
+//! coordinate outside `i32` or a null coordinate is a query error, and a row with a null
+//! chromosome gives no fragment. The df1 columns are read where they lie, as the kernels read
+//! them (`array_utils::get_join_col_arrays`): Utf8, Utf8View or LargeUtf8 chromosomes and `Int32`
+//! coordinates (DataFusion's types for the databio-8p Parquet files) without a copy; `Int64` or
+//! unsigned coordinates are narrowed to `i32` (a copy per batch). The other df1 columns follow
+//! each fragment's row (`take`); start and end are `Int64`, as in polars-bio.
+
+use std::borrow::Cow;
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, RecordBatch, UInt32Array};
+use datafusion::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, UInt32Array};
 use datafusion::arrow::compute::{cast, take};
-use datafusion::arrow::datatypes::{DataType, Int64Type, SchemaRef};
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion_bio_function_ranges::array_utils::{ContigArray, PosArray, get_join_col_arrays};
 use futures::StreamExt;
 
 use crate::dist_payload::Cols;
@@ -50,28 +57,46 @@ fn column<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a ArrayRef> {
         .ok_or_else(|| DataFusionError::Execution(format!("subtract: no column {name}")))
 }
 
-fn i32_coordinate(value: i64) -> Result<i32> {
-    i32::try_from(value).map_err(|_| {
-        DataFusionError::Execution(format!("subtract: coordinate {value} outside i32 (the interval tree is on i32)"))
-    })
+/// One coordinate column as `i32`: borrowed from an `Int32` column, narrowed (copied) from the
+/// other integer types; a null or a value outside `i32` is an error.
+fn coordinates<'a>(pos: PosArray<'a>, name: &str) -> Result<Cow<'a, [i32]>> {
+    let nulls = match &pos {
+        PosArray::Int32(a) => a.null_count(),
+        PosArray::Int64(a) => a.null_count(),
+        PosArray::UInt32(a) => a.null_count(),
+        PosArray::UInt64(a) => a.null_count(),
+    };
+    if nulls > 0 {
+        return Err(DataFusionError::Execution(format!("subtract: {nulls} null value(s) in df1 coordinate column {name}")));
+    }
+    match pos {
+        PosArray::Int32(a) => Ok(Cow::Borrowed(a.values())),
+        other => Ok(Cow::Owned(other.resolve().map_err(|e| DataFusionError::Execution(format!("subtract: {e}")))?.into_owned())),
+    }
+}
+
+/// The chromosome, start and end of a probe batch.
+type ProbeColumns<'a> = (ContigArray<'a>, Cow<'a, [i32]>, Cow<'a, [i32]>);
+
+/// The chromosome, start and end of a probe batch, read in place where the types allow.
+fn probe_columns<'a>(batch: &'a RecordBatch, cols: &Cols) -> Result<ProbeColumns<'a>> {
+    let (contigs, starts, ends) = get_join_col_arrays(batch, cols.as_refs())?;
+    Ok((contigs, coordinates(starts, &cols.1)?, coordinates(ends, &cols.2)?))
 }
 
 fn subtract_batch(batch: &RecordBatch, index: &SubtractIndex, cols: &Cols, strict: bool, schema: &SchemaRef) -> Result<RecordBatch> {
-    let contigs = cast(column(batch, &cols.0)?, &DataType::Utf8)?;
-    let contigs = contigs.as_string::<i32>();
-    let starts = cast(column(batch, &cols.1)?, &DataType::Int64)?;
-    let ends = cast(column(batch, &cols.2)?, &DataType::Int64)?;
-    let (starts, ends) = (starts.as_primitive::<Int64Type>(), ends.as_primitive::<Int64Type>());
+    let contig_nulls = column(batch, &cols.0)?.logical_nulls();
+    let (contigs, starts, ends) = probe_columns(batch, cols)?;
 
     let (mut rows, mut out_starts, mut out_ends) = (Vec::new(), Vec::new(), Vec::new());
     let mut hits: Vec<(i64, i64)> = Vec::new();
     let mut cached: Option<(&str, Option<&coitrees::COITree<(), u32>>)> = None;
     for i in 0..batch.num_rows() {
-        if contigs.is_null(i) || starts.is_null(i) || ends.is_null(i) {
+        if contig_nulls.as_ref().is_some_and(|n| n.is_null(i)) {
             continue;
         }
-        let (ls, le) = (starts.value(i), ends.value(i));
-        let (qs, qe) = (i32_coordinate(ls)?, i32_coordinate(le)?);
+        let (qs, qe) = (starts[i], ends[i]);
+        let (ls, le) = (i64::from(qs), i64::from(qe));
         let empty = if strict { ls >= le } else { ls > le };
         if empty {
             continue;
@@ -134,7 +159,8 @@ fn subtract_batch(batch: &RecordBatch, index: &SubtractIndex, cols: &Cols, stric
 mod tests {
     use super::*;
     use ahash::AHashMap;
-    use datafusion::arrow::array::{Int32Array, StringArray};
+    use datafusion::arrow::array::{AsArray, Int32Array, StringArray, StringViewArray};
+    use datafusion::arrow::datatypes::{DataType, Int32Type, Int64Type};
     use datafusion::arrow::datatypes::{Field, Schema};
     use datafusion_bio_function_ranges::build_coitree_from_batches;
 
@@ -241,9 +267,63 @@ mod tests {
     }
 
     #[test]
+    fn probe_coordinates_are_borrowed() {
+        // As DataFusion reads the databio-8p Parquet files: contig Utf8View, start and end Int32.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("contig", DataType::Utf8View, false),
+            Field::new("pos_start", DataType::Int32, false),
+            Field::new("pos_end", DataType::Int32, false),
+        ]));
+        let rows = [("chr1", 0, 100), ("chr1", 200, 300), ("chr2", 5, 50)];
+        let view = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringViewArray::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.1))),
+                Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.2))),
+            ],
+        )
+        .unwrap();
+        let cols = Cols("contig".into(), "pos_start".into(), "pos_end".into());
+        let (contigs, starts, ends) = probe_columns(&view, &cols).unwrap();
+        assert!(matches!(contigs, ContigArray::Utf8View(_)));
+        let values = |i: usize| view.column(i).as_primitive::<Int32Type>().values().as_ptr();
+        assert!(matches!(starts, Cow::Borrowed(_)) && starts.as_ptr() == values(1));
+        assert!(matches!(ends, Cow::Borrowed(_)) && ends.as_ptr() == values(2));
+        // The same result as from Utf8 / Int64 columns.
+        let wide = batch(&rows.map(|(c, s, e)| (c, i64::from(s), i64::from(e))), None);
+        let df2 = [("chr1", 50, 250), ("chr2", 10, 20)];
+        let out = subtract_batch(&view, &index(&df2), &cols, true, &wide.schema()).unwrap();
+        let (c, s, e) = (out.column(0).as_string::<i32>(), out.column(1).as_primitive::<Int64Type>(), out.column(2).as_primitive::<Int64Type>());
+        let mut got: Vec<_> = (0..out.num_rows()).map(|i| (c.value(i).to_string(), s.value(i), e.value(i))).collect();
+        got.sort();
+        assert_eq!(got, subtract(&wide, &df2, true).unwrap());
+    }
+
+    #[test]
+    fn null_coordinate_is_an_error() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("contig", DataType::Utf8, false),
+            Field::new("pos_start", DataType::Int64, true),
+            Field::new("pos_end", DataType::Int64, false),
+        ]));
+        let df1 = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from_iter_values(["chr1"])),
+                Arc::new(Int64Array::from(vec![None])),
+                Arc::new(Int64Array::from(vec![10])),
+            ],
+        )
+        .unwrap();
+        let err = subtract(&df1, &[("chr1", 0, 10)], true).unwrap_err().to_string();
+        assert!(err.contains("null"), "{err}");
+    }
+
+    #[test]
     fn coordinate_outside_i32_is_an_error() {
         let df1 = batch(&[("chr1", 0, i64::from(i32::MAX) + 1)], None);
         let err = subtract(&df1, &[("chr1", 0, 10)], true).unwrap_err().to_string();
-        assert!(err.contains("outside i32"), "{err}");
+        assert!(err.contains("overflows i32"), "{err}");
     }
 }

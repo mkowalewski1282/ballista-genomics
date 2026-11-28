@@ -171,25 +171,22 @@ pub fn op_definition(op: DistOp) -> OpSpec {
         },
         DistOp::Merge => OpSpec {
             // The data is deliberately split into TWO files (data/parts_a/): the overlapping
-            // gene_A1=[100,200) and gene_A2=[150,300) are in DIFFERENT files, so the
-            // correct result [100,300) appears ONLY if the hash shuffle by chrom
-            // actually moved rows between partitions. Otherwise MergeExec would merge
-            // them separately and return two intervals instead of one - the
-            // correctness test would fail loudly.
+            // gene_A1=[100,200) and gene_A2=[150,300) are in DIFFERENT files, so they are in
+            // different parts, and the correct result [100,300) appears ONLY if the second
+            // phase glues the parts' merged intervals (`two_phase_merge.rs`). Otherwise the
+            // result would have two intervals instead of one - the correctness test would fail
+            // loudly.
             sql: "SELECT * FROM dist_merge('intervals_a', 'data/parts_a', \
                                            'chrom', 'start', 'end', 0, 'strict') \
                   ORDER BY chrom, start"
                 .to_string(),
             output_csv: "dist_merge_result.csv",
             explain_txt: "dist_merge_explain.txt",
-            title: "dist_merge, fully distributed (hash shuffle by chrom)",
+            title: "dist_merge, fully distributed (two phases, no shuffle of the input)",
         },
         DistOp::Subtract => OpSpec {
-            // A BINARY node: both sides must be co-partitioned by chrom,
-            // because SubtractExec::execute(partition) reads the SAME partition from
-            // the left and the right side. DataFusion enforces this through needs_alignment
-            // (when at least one child requires a hash, all hash-distributed children
-            // get hash_necessary=true) - hence the expected 2x Hash([chrom ...) in the plan.
+            // df2 (intervals_b) is indexed once, df1 is streamed in equal parts through the
+            // index (`streaming_subtract.rs`): one stage, no shuffle of either input.
             sql: "SELECT * FROM dist_subtract('intervals_a', 'data/parts_a', \
                                               'intervals_b', 'data/parts_b', \
                                               'chrom', 'start', 'end', 'strict') \
@@ -197,7 +194,7 @@ pub fn op_definition(op: DistOp) -> OpSpec {
                 .to_string(),
             output_csv: "dist_subtract_result.csv",
             explain_txt: "dist_subtract_explain.txt",
-            title: "dist_subtract, fully distributed (two-sided hash shuffle)",
+            title: "dist_subtract, fully distributed (indexed df2, df1 in equal parts)",
         },
         DistOp::Nearest => OpSpec {
             // The indexed probe (indexed_probe.rs): the left (indexed) table is indexed once,

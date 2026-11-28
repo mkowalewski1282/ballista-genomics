@@ -254,6 +254,23 @@ def test_overlap_single_stage_one_build(parquet_dirs, tmp_path):
     assert "ResultSinkExec: op=overlap, mode=count" in txt, txt
 
 
+def test_overlap_tie_indexes_df2(tmp_path):
+    """Equal row counts (12 and 12, in 3 and 2 files): `BIO_OVERLAP_INDEX_SIDE=smaller` indexes
+    df2, as polars-bio does - df1 is indexed only when it has fewer rows."""
+    from tests.parquet_fixture import FIXTURE_A, write_parts
+
+    left = write_parts(FIXTURE_A, tmp_path / "a", n_files=3)
+    right = write_parts(FIXTURE_A, tmp_path / "b", n_files=2)
+    txt, stages = _client_explain(
+        ["--op", "overlap", "--left", str(left), "--right", str(right)],
+        tmp_path / "overlap_explain.txt",
+        BIO_TARGET_PARTITIONS="2", BIO_INDEX_MODE="shared", BIO_OVERLAP_INDEX_SIDE="smaller",
+    )
+    probe = _probe_line(txt)
+    assert "op=overlap, indexed=df2" in probe, txt
+    assert _metric(probe, "index_rows") == len(FIXTURE_A), txt
+
+
 def test_no_shuffle_of_input_data(parquet_dirs, tmp_path):
     """The only exchange of overlap is the result: the single stage reads the probe input
     from files (no ShuffleReaderExec) and writes only the sink's rows (no hash or round-robin
@@ -394,3 +411,16 @@ def test_technical_doc_lists_copy_audit():
     assert nodes, "no execution nodes found"
     missing = sorted(n for n in nodes if f"`{n}`" not in audit)
     assert not missing, f"nodes missing from the copy audit: {missing}"
+
+
+def test_coitrees_variant_matches_polars_bio_wheel():
+    """The binaries report the COITree variant they were built with (`coitrees::VARIANT`): on
+    x86_64 it must be `avx`, the variant of the polars-bio wheel (built for `target-cpu=skylake`).
+    A `RUSTFLAGS` in the build environment overrides `.cargo/config.toml` and gives `basic`."""
+    import platform
+
+    variant = _version_info()["coitrees_variant"]
+    if platform.machine() == "x86_64":
+        assert variant == "avx", variant
+    else:
+        assert variant in ("neon", "basic"), variant

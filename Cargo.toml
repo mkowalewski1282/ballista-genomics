@@ -24,8 +24,8 @@ datafusion-proto = "55"
 # so the dependency adds nothing to the build.
 datafusion-datasource = { version = "=55.2.0", default-features = false }
 # Local copy of datafusion-bio-function-ranges v0.25.0 (DataFusion 55.2; polars-bio 0.37 ships
-# v0.24.0 with the same algorithms - a transitional period) with two visibility patches - see
-# vendor/PATCH.md. Needed by the codecs for the physical nodes of the range operations.
+# v0.24.0 with the same algorithms - a transitional period) with visibility patches and marked
+# logic patches - see vendor/PATCH.md. Its kernels run inside the nodes of this crate.
 datafusion-bio-function-ranges = { path = "vendor/datafusion-bio-function-ranges" }
 # The index types of the algorithm crate, named when an index is written to and read from a file:
 # the interval tree (vendored with patches, see [patch.crates-io] below) and the hash map of its

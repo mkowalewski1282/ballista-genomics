@@ -3,9 +3,10 @@
 //!
 //! Why wrap: the fields of the vendored providers are private, so they cannot be
 //! read during serialization. `DistBioProvider` keeps next to them an explicit
-//! `DistPayload` with the constructor parameters, and `scan()` delegates to the
-//! real provider - so the algorithmic engine (COITrees) is still used and
-//! nothing is reimplemented.
+//! `DistQuery` (the constructor parameters and the query options). The vendored provider gives
+//! the schema and, for overlap, the kernel template; `scan()` builds the plan for a cluster
+//! (`IndexedProbeExec` over equal parts of the probe input, the two-phase merge), and every
+//! task runs the vendored kernels - the algorithms (COITrees) are not reimplemented.
 //!
 //! One type instead of one type per operation. Adding another operation = one enum
 //! variant + one `match` arm in `build()`.

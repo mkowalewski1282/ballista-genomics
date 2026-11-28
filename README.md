@@ -134,7 +134,7 @@ sequenceDiagram
     Note over C: 1b. ctx.sql("SELECT ... FROM<br/>dist_merge(...)")
     Note over C: 1c. DistTableFunction::call<br/>→ DistBioProvider::build<br/>(own bio session, registers<br/>the input files)
     Note over C: 2a. BallistaQueryPlanner<br/>→ DistributedQueryExec::execute
-    Note over C: 2b. LogicalPlanNode with<br/>BioDistLogicalCodec::<br/>try_encode_table_provider<br/>(DistPayload::encode)
+    Note over C: 2b. LogicalPlanNode with<br/>BioDistLogicalCodec::<br/>try_encode_table_provider<br/>(DistQuery::encode)
     C->>S: 2c. LOGICAL PLAN SERIALIZED:<br/>gRPC execute_query_push<br/>(ExecuteQueryParams)
 ```
 
@@ -150,7 +150,7 @@ sequenceDiagram
     participant S as Scheduler process<br/>ballista_node scheduler
 
     Note over S: 3a. SchedulerServer::parse_plan<br/>BioDistLogicalCodec::<br/>try_decode_table_provider
-    Note over S: 3b. DistPayload::decode<br/>→ DistBioProvider::build<br/>(session from bio_session_state)
+    Note over S: 3b. DistQuery::decode<br/>→ DistBioProvider::build<br/>(session from bio_session_state)
     Note over S: 3c. TaskManager::submit_plan<br/>→ AdaptiveExecutionGraph::try_new
     Note over S: 3d. AdaptivePlanner::try_new<br/>→ create_physical_plan<br/>→ DistBioProvider::scan
     Note over S: 3e. row_range_scan (P equal parts)<br/>→ IndexedProbeExec (overlap: kernel<br/>template from the vendored provider)<br/>or two_phase_merge; mode A:<br/>ResultSinkExec on top

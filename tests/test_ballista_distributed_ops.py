@@ -105,15 +105,15 @@ def test_part_files_union_equals_canonical_intervals():
 
 def test_ballista_distributed_merge_matches_oracle():
     """
-    Fully distributed merge: hash shuffle by chromosome + MergeExec on the
-    executor, with the result compared with the local pb.merge().
+    Fully distributed merge in two phases (each task merges its part, one task glues the
+    seams), with the result compared with the local pb.merge().
 
     This test is also a DISTRIBUTION TEST, not only a correctness test:
     the overlapping gene_A1=[100,200) and gene_A2=[150,300) lie in DIFFERENT
-    input files (a_part1.csv / a_part2.csv), so they land in different source
-    partitions. The correct result [100,300) can arise ONLY if the hash shuffle
-    by `chrom` actually moved them into one partition. If distribution stopped
-    working, we would get two separate intervals instead of one.
+    input files (a_part1.csv / a_part2.csv), so they land in different parts.
+    The correct result [100,300) can arise ONLY if the second phase glues the
+    parts' merged intervals. If it did not, we would get two separate intervals
+    instead of one.
     """
     _run_dist("merge")
     out = OUTPUT_DIR / "dist_merge_result.csv"
@@ -130,19 +130,14 @@ def test_ballista_distributed_merge_matches_oracle():
     )
     assert ("chr1", 100, 300) in actual, (
         "No merged [100,300) - intervals from DIFFERENT input files were not "
-        "joined, which means the hash shuffle by chrom did not work."
+        "joined, which means the second merge phase did not glue the parts."
     )
 
 
 def test_ballista_distributed_subtract_matches_oracle():
     """
-    Fully distributed subtract: a TWO-SIDED hash shuffle by chromosome.
-
-    This is the strongest demonstration of distribution in this suite: SubtractExec
-    is a binary node, and `execute(partition)` reaches for the SAME partition on the
-    left and on the right. A correct result therefore requires both sides to be
-    co-partitioned by `chrom` into the same number of partitions. Both tables are
-    split into 2 files each, so both have a parallel source stage.
+    Fully distributed subtract: df2 indexed once, df1 streamed through the index in
+    equal parts (one part per file of data/parts_a), so every task must see all of df2.
     """
     _run_dist("subtract")
     out = OUTPUT_DIR / "dist_subtract_result.csv"
@@ -199,11 +194,11 @@ def test_distributed_nearest_agrees_with_local_nearest():
     """
     A STRICTER condition than distance agreement: the distributed nearest must pick
     EXACTLY the same partners as the local `nearest_local`: the same engine, the
-    same build_nearest_indexes function, the same left_batch (only after a round
-    trip through Arrow IPC).
+    same build_nearest_indexes function, the same indexed batch (built once by the
+    executors, `indexed_probe.rs`).
 
-    This is the actual broadcast test: if only PART of the left table reached the
-    executor, the distances could come out inflated and the partner choice
+    This is the actual index test: if the index covered only PART of the indexed
+    table, the distances could come out inflated and the partner choice
     different, and comparing just the distances with pb would not catch that,
     because pb computes on the full data on its side.
     """
@@ -225,8 +220,8 @@ def test_distributed_nearest_agrees_with_local_nearest():
 
     assert dist_pairs == local_pairs, (
         f"Distributed and local nearest chose DIFFERENT partners - a sign "
-        f"that the left-table broadcast was incomplete or the row order in "
-        f"left_batch diverged.\n"
+        f"that the index of the indexed table was incomplete or the row order in "
+        f"its batch diverged.\n"
         f"Only local:        {local_pairs - dist_pairs}\n"
         f"Only distributed: {dist_pairs - local_pairs}"
     )

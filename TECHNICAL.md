@@ -82,17 +82,19 @@ Module map:
 | Module | Contents |
 |---|---|
 | `dist_udtf` | `DistTableFunction`: the `dist_*` SQL table functions, argument parsing |
-| `dist_payload` | `DistOp` (operation tag), `DistPayload` (constructor arguments), `TableRef`, `Cols` |
+| `dist_payload` | `DistOp` (operation tag), `DistPayload` (constructor arguments), `DistQuery` (payload and options, what the logical codec writes), `TableRef`, `Cols` |
 | `dist_provider` | `DistBioProvider` (wrapper `TableProvider`); the overlap plan (indexed side, kernel template) |
 | `dist_options` | `DistOptions`: result mode, index mode, overlap index side, index directory, `query_id` |
 | `indexed_probe` | `IndexedProbeExec`: an indexed operation in one stage, the index built once |
 | `index_file`, `index_lock`, `index_registry` | the index file (mapped, no copy), the build-once lock protocol, the per-process registry |
 | `row_range` | `RowRangeParquetSource`, `row_range_scan`: the probe input in P equal parts of rows |
 | `result_sink` | `ResultSinkExec`: result mode A |
+| `two_phase_merge` | `PartialMergeExec`, `FinalMergeExec`: merge in two phases |
+| `streaming_subtract` | subtract as a stream of df1 over the index of df2 |
 | `logical_codec` | `BioDistLogicalCodec` |
 | `bio_phys_codec` | `BioRangesPhysicalCodec`, `placeholder_props`, `recompute_with_children` |
 | `physical_codec` | `IntervalJoinPhysicalCodec`, `INTERVAL_JOIN_ALGORITHM`, `INTERVAL_JOIN_LOW_MEMORY` |
-| `codec_io` | binary encoding primitives, schema and Arrow IPC helpers, `ipc_len` |
+| `codec_io` | binary encoding primitives, schemas as protobuf bytes |
 | `cluster` | session configuration and state shared by all processes, explicit Ballista settings |
 | `runner` | `connect_from_env`, environment variables, the `dist_ops` queries and output |
 | `scenario` | `bench_client` scenario → SQL in a normalized output schema |
@@ -143,10 +145,11 @@ custom `TableProvider` becomes a `CustomTableScanNode` whose bytes come from the
 `LogicalExtensionCodec`; without one the client fails with "LogicalExtensionCodec is not
 provided".
 
-`BioDistLogicalCodec::try_encode_table_provider` writes `DistPayload::encode()` for a
+`BioDistLogicalCodec::try_encode_table_provider` writes `DistQuery::encode()` (magic
+`0xD1570005`: the operation's `DistPayload` and the query options of `dist_options.rs`) for a
 `DistBioProvider` and delegates anything else to Ballista's default codec. On the scheduler
 `SchedulerServer::parse_plan` decodes the plan, and `try_decode_table_provider` calls
-`DistPayload::decode()` and rebuilds the provider with `DistBioProvider::build`, which registers
+`DistQuery::decode()` and rebuilds the provider with `DistBioProvider::build`, which registers
 the input files again in the scheduler. Nothing of the provider's state is serialized, only the
 recipe for rebuilding it:
 
@@ -175,8 +178,8 @@ Ballista's own nodes (`ShuffleWriterExec`, `ShuffleReaderExec`, ...) go through 
 physical codec; our nodes go through the chain
 
 ```text
-BioRangesPhysicalCodec        magic 0xD1570003 + tag: MergeExec, SubtractExec,
-                                DataSourceExec with RowRangeParquetSource, ResultSinkExec, IndexedProbeExec
+BioRangesPhysicalCodec        magic 0xD1570003 + tag: DataSourceExec with RowRangeParquetSource (5),
+                                ResultSinkExec (6), IndexedProbeExec (7), PartialMergeExec (8), FinalMergeExec (9)
   -> IntervalJoinPhysicalCodec   magic 0xD1570002: IntervalJoinExec (in the overlap template)
        -> BallistaPhysicalExtensionCodec (Ballista's default)
 ```
@@ -190,8 +193,7 @@ inputs }`), so each codec writes only the node's own parameters:
 | `DataSourceExec` with `RowRangeParquetSource` | the same scan with the plain `ParquetSource` (datafusion-proto), the planned rows per partition, the row range of every file | the scan with `RowRangeParquetSource` and the files' row ranges (`ParquetRowSelection`) |
 | `ResultSinkExec` | operation, result mode, the normalized column mapping | `ResultSinkExec::try_new` |
 | `IntervalJoinExec` | `on` pairs and the filter expression as `PhysicalExprNode` (`serialize_physical_expr`), the filter's column indices and sides, `join_type`, `partition_mode`, `null_equals_null`, algorithm, low-memory flag | the filter's intermediate schema from the column indices and the input schemas; `ColIntervals` with `parse_intervals` (the function the optimizer rule uses); the node with `IntervalJoinExec::try_new` |
-| `MergeExec` | `strict`, output schema, columns, `min_dist` | struct literal (patch 2) |
-| `SubtractExec` | `strict`, output schema, left and right columns, `left_contig_col_idx`, `has_extra_cols` | struct literal (patch 2) |
+| `PartialMergeExec`, `FinalMergeExec` | columns, `min_dist`, `strict` | `try_new` with the node's child (the output schema follows from the columns) |
 
 Details that matter:
 
@@ -213,8 +215,8 @@ Details that matter:
 ### 3.3 Encoding format
 
 `src/codec_io.rs`: little-endian integers, byte strings and strings prefixed with a `u32`
-length, booleans as one byte, schemas as protobuf bytes, record batches as an Arrow IPC stream
-(`StreamWriter`; the schema is written first, so an empty batch round-trips). Each payload starts
+length, booleans as one byte, schemas as protobuf bytes. No record batch is encoded: a plan
+carries no data ([section 5](#5-no-table-in-the-plan)). Each payload starts
 with a `u32` magic number, which is how a codec recognizes its own nodes and delegates everything
 else. The format is not versioned: the client, the scheduler and the executors must run binaries
 built from the same source.
@@ -271,11 +273,11 @@ kernel template - about 7 KB with ex-rna (9.9 M rows) as df2
 
 ## 6. Per-operation execution
 
-The plans below are `EXPLAIN ANALYZE` output of `bench_client --explain-analyze` on a cluster of a
-scheduler and two executors with one slot each, `BIO_TARGET_PARTITIONS=2`, release binaries,
-databio-8p pair 2-7 (first table `exons`, 438 694 intervals; second `ex-anno`, 1 194 285
-intervals; merge on `ex-anno`). Metrics, file lists and the output projections are shortened.
-Stage ids start at 0 (adaptive planner). The metrics of a stage are summed over its tasks.
+The plans below are shortened `EXPLAIN ANALYZE` output on the small data of the tests: overlap
+of `bench_client --explain-analyze` on the generated Parquet fixture (`tests/parquet_fixture.py`,
+12 and 7 rows, `BIO_TARGET_PARTITIONS=3`), merge of `dist_ops merge` on the CSV data in `data/`
+(`BIO_TARGET_PARTITIONS=2`). The README has the plans' numbers on databio-8p pair 2-7. Stage ids
+start at 0 (adaptive planner). The metrics of a stage are summed over its tasks.
 
 ### 6.1 overlap
 
@@ -328,9 +330,11 @@ index_bytes=<n>`. The tests `test_overlap_single_stage_one_build`,
 Merge runs in two phases without a shuffle of its input (`src/two_phase_merge.rs`). Phase 1:
 `PartialMergeExec`, one task per equal row range of the input, builds the vendored `MergeExec`
 over its part inside `execute` (in the plan, its `KeyPartitioned` requirement would force a hash
-shuffle by chromosome) and emits the merged intervals of the part sorted by chromosome and
-start. Phase 2: `FinalMergeExec`, one task, reads the sorted partial results through
-`SortPreservingMergeExec` and glues the intervals that meet at the seams between the parts with
+shuffle by chromosome) and emits the merged intervals of the part sorted by chromosome,
+start and end (the order in which the kernel's single pass meets them; with start alone a tie
+between parts - a zero-length interval of one part and a longer one of another - would reach the
+seam pass in the wrong order). Phase 2: `FinalMergeExec`, one task, reads the sorted partial
+results through `SortPreservingMergeExec` and glues the intervals that meet at the seams between the parts with
 the kernel's condition (`start < end + min_dist`, `<=` when not strict), adding up their
 `n_intervals`. For `min_dist >= 0` (a negative value is a planning error, `dist_udtf.rs`) this
 equals merging the whole input in one pass. Only the partial results are exchanged. `dist_ops
@@ -345,8 +349,8 @@ ShuffleWriterExec: partitioning: UnknownPartitioning(2), metrics=[output_rows=5,
 =========SuccessfulStage[stage_id=1, partitions=1]=========
 ShuffleWriterExec: partitioning: UnknownPartitioning(1), metrics=[output_rows=4, ...]
   FinalMergeExec: min_dist=0, strict=true
-    SortPreservingMergeExec: [chrom@0 ASC, start@1 ASC], metrics=[output_rows=5, ...]
-      RangeShuffleReaderExec: upstream_stage: 0, partitions: 2, ordering: chrom@0 ASC, start@1 ASC, ...
+    SortPreservingMergeExec: [chrom@0 ASC, start@1 ASC, end@2 ASC], metrics=[output_rows=5, ...]
+      RangeShuffleReaderExec: upstream_stage: 0, partitions: 2, ordering: chrom@0 ASC, start@1 ASC, end@2 ASC, ...
 ```
 
 ### 6.3 subtract
@@ -629,18 +633,19 @@ mapping; "yes" names the copy and why it is needed. Paths under `vendor/` are ab
 | indexed input → nearest index (build) | `src/indexed_probe.rs:344`, `:321` | yes | one batch of the indexed input (`concat_batches`) and the sorted per-chromosome arrays of `build_nearest_indexes` |
 | indexed input → coverage, count, subtract index (build) | `src/indexed_probe.rs:327`, `:335` | yes | `build_coitree_from_batches` copies the intervals into COITree nodes |
 | index → index file (write, mode `shared`) | `src/index_file.rs:178`, `:188`, `:203` | yes | `node_bytes` and `plain_bytes` copy the nodes and arrays into the IPC buffers, the rows are IPC-encoded; written one section at a time, once per query |
-| index file → index (load, mode `shared`) | `src/index_file.rs:334`, `:414`, `:417`, `:428` | no | `mmap` wrapped in one `Buffer` (`from_custom_allocation`); trees, arrays and rows borrowed from it |
+| index file → index (load, mode `shared`) | `src/index_file.rs:334`, `:414`, `:422`, `:428` | no | `mmap` wrapped in one `Buffer` (`from_custom_allocation`); trees, arrays and rows borrowed from it |
 | index → tasks of one process | `src/index_registry.rs:69`, `src/indexed_probe.rs:524` | no | one `Arc<IndexData>` per kind; `RecordBatch::clone` clones `Arc`s |
 | nearest: indexed start/end → kernel | `ranges/nearest.rs:291` | yes | `get_nearest_stream` copies the start and end columns of the indexed batch into `Vec<i32>` once per task (for distances); not per probe batch |
+| overlap: probe batch → join keys and bounds (in the kernel) | `ranges/physical_planner/joins/interval_join.rs:1935` | yes (per probe batch) | the unchanged `IntervalJoinStream` evaluates the probe's bounds as new `Int32` arrays (`evaluate_as_i32`, e.g. `pos_end - 1` under `strict`) and hashes the chromosome keys, as in polars-bio |
 | overlap result columns | `ranges/physical_planner/joins/interval_join.rs:1628`, `:1631` | yes | `take` of the matching rows of both sides: the result rows are new |
 | nearest result columns | `ranges/nearest.rs:456`, `:463` | yes | `take` of the indexed and the probe rows |
 | coverage result columns | `ranges/interval_tree.rs:281` | no (probe columns) | the probe columns are reused, only the count column is new |
-| subtract: probe coordinates | `src/streaming_subtract.rs:60` | no | `cast` to the type a column already has returns its buffers |
-| subtract result columns | `src/streaming_subtract.rs:126` | yes | the pieces of df1 rows are new rows: new start/end, `take` of the other columns |
+| subtract: probe coordinates | `src/streaming_subtract.rs:73`, `:79` | no (Utf8 / Utf8View / LargeUtf8, `Int32`) | read where they lie with the kernels' `get_join_col_arrays`; `Int64` or unsigned coordinates (e.g. inferred from CSV) are narrowed to `i32`, a copy per batch |
+| subtract result columns | `src/streaming_subtract.rs:148` | yes | the pieces of df1 rows are new rows: new start/end, `take` of the other columns |
 | merge phase 1: part → merged intervals (`PartialMergeExec`) | `src/two_phase_merge.rs:182`, `ranges/grouped_stream.rs:94` | yes | the kernel collects the part's coordinates per chromosome and sorts them; the merged intervals are new rows |
 | merge: partial results → phase 2 | `src/two_phase_merge.rs:63` | yes (shuffle) | the partial results cross tasks: shuffle file (Arrow IPC, uncompressed) and `SortPreservingMergeExec`; the only data merge exchanges |
 | merge phase 2: glue (`FinalMergeExec`) | `src/two_phase_merge.rs:256` | yes | the glued intervals are new rows (merge's result) |
-| result → sink (`ResultSinkExec`, mode A) | `src/result_sink.rs:105`, `:234` | no | key columns selected by `Arc`; the checksum reads them in place |
+| result → sink (`ResultSinkExec`, mode A) | `src/result_sink.rs:105`, `:234` | no (mode `count`); yes (mode `checksum`) | key columns selected by `Arc`; in mode `count` only their lengths are read. Mode `checksum` turns every key column into per-row codes (`src/checksum.rs:65`; chromosomes cast to Utf8 at `:112`, coordinates to `Int64` at `:126`), new vectors per batch |
 | sink → client (mode A) | Ballista shuffle writer, Flight `do_get` | yes (one row per task) | `{rows, checksum}` of each task: 16 bytes per task cross processes |
 | result → client (mode `full`) | Ballista shuffle writer, Flight `do_get` | yes | every result row crosses processes (IPC file, then `do_get` with LZ4, [section 7](#7-ballista-55-configuration)) |
 | task plan → executor | `src/indexed_probe.rs` (`task_plan_is_small`) | no data | the plan carries paths, schemas, row ranges and the kernel template, about 7 KB ([section 5](#5-no-table-in-the-plan)) |

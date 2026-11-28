@@ -173,7 +173,7 @@ fn reset_peak_rss() -> std::io::Result<()> {
     std::fs::write("/proc/self/clear_refs", "5")
 }
 
-/// VmHWM tego procesu w bajtach.
+/// The peak RSS (VmHWM) of this process in bytes.
 fn peak_rss_bytes() -> std::io::Result<u64> {
     let status = std::fs::read_to_string("/proc/self/status")?;
     status
@@ -315,7 +315,7 @@ fn version_info() -> String {
         "{{\"ballista\": \"{}\", \"datafusion\": \"{}\", \"adaptive_query_planner\": {}, \
          \"max_partitions_per_task\": {}, \"share_file_statistics_cache\": {}, \
          \"grpc_client_max_message_size\": {}, \"coalesce_enabled\": {}, \
-         \"shuffle_compression_codec\": \"{}\"}}",
+         \"shuffle_compression_codec\": \"{}\", \"coitrees_variant\": \"{}\"}}",
         ballista_core::BALLISTA_VERSION,
         datafusion::DATAFUSION_VERSION,
         config.ballista_adaptive_query_planner_enabled(),
@@ -324,6 +324,7 @@ fn version_info() -> String {
         config.ballista_grpc_client_max_message_size(),
         ballista.coalesce_enabled(),
         codec,
+        coitrees::VARIANT,
     )
 }
 
