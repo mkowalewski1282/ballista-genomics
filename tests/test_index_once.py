@@ -147,3 +147,14 @@ def test_nearest_and_coverage_empty_indexed_side(op, mode, tmp_path):
     out = tmp_path / f"{op}.parquet"
     r = run_client(op_args(op, left, right, out), env=env_for(tmp_path / "index", mode))
     check_result(op, r, out, expected(op, left, right))
+
+
+@pytest.mark.parametrize("parts", [2, 3, 4])
+@pytest.mark.parametrize("mode", MODES)
+def test_subtract_matches_polars_bio(mode, parts, pairs, tmp_path):
+    """df1 streamed, df2 indexed (touching, overlapping and duplicate intervals, a chromosome on
+    one side only - see parquet_fixture.py)."""
+    left, right = pairs["df2_smaller"]
+    out = tmp_path / "subtract.parquet"
+    r = run_client(op_args("subtract", left, right, out), env=env_for(tmp_path / "index", mode, "smaller", parts))
+    check_result("subtract", r, out, expected("subtract", left, right))

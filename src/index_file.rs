@@ -9,7 +9,7 @@
 //! `coitrees_variant` (`coitrees::VARIANT`: a tree written by one variant cannot be read by
 //! another) and `node_size` (bytes of a tree node of this kind). A mismatch is a query error
 //! naming the field. Then one record batch per array ("section"): `part` (`nodes`, `by_start`,
-//! `prefix_max_end`, `by_end`, `starts`, `ends`, `empty` or `rows`), the `contig` or the join
+//! `prefix_max_end`, `by_end`, `starts`, `ends` or `rows`), the `contig` or the join
 //! `key` it belongs to, the tree shape (`node_count`, `len`, `root_idx`, `height`; for an array
 //! its length) and `bytes` - the memory image of the array: `node_bytes()` of a tree,
 //! `plain_bytes()` of an array, or an Arrow IPC stream of the indexed rows (overlap, nearest).
@@ -80,12 +80,11 @@ impl IndexKind {
     }
 }
 
-/// The index of subtract: a tree of the df2 intervals per chromosome, and per chromosome the
-/// positions of its empty intervals (start = end), which a tree does not return but which still
-/// split df1 intervals.
+/// The index of subtract: a tree of the df2 intervals per chromosome, with their raw bounds -
+/// empty intervals (start = end) included, which the tree query returns like any other
+/// (`streaming_subtract.rs`).
 pub struct SubtractIndex {
     pub trees: AHashMap<String, COITree<(), u32>>,
-    pub empty: AHashMap<String, SliceStorage<i32>>,
 }
 
 /// An index, built in memory or loaded from an index file.
@@ -288,9 +287,6 @@ fn write_sections(data: &IndexData, mut emit: impl FnMut(Section) -> Result<()>)
         IndexData::Subtract(index) => {
             for (contig, tree) in sorted(&index.trees) {
                 emit(Section::tree("nodes", Some(contig.clone()), None, tree))?;
-            }
-            for (contig, empty) in sorted(&index.empty) {
-                emit(Section::array("empty", contig, empty))?;
             }
         }
     }
@@ -501,11 +497,7 @@ impl Loaded {
                 for s in parts("nodes") {
                     trees.insert(Self::contig(s, path)?.clone(), self.tree::<()>(s, path)?);
                 }
-                let mut empty = AHashMap::new();
-                for s in parts("empty") {
-                    empty.insert(Self::contig(s, path)?.clone(), self.array::<i32>(s, path)?);
-                }
-                IndexData::Subtract(Arc::new(SubtractIndex { trees, empty }))
+                IndexData::Subtract(Arc::new(SubtractIndex { trees }))
             }
         })
     }
@@ -558,10 +550,7 @@ mod tests {
 
     fn subtract_index() -> SubtractIndex {
         let batch = interval_batch(1_000, 23);
-        let mut empty = AHashMap::new();
-        empty.insert("chr1".to_string(), SliceStorage::owned(vec![5, 900, 40_000]));
-        empty.insert("chr2".to_string(), SliceStorage::owned(vec![]));
-        SubtractIndex { trees: build_coitree_from_batches(vec![batch], COLS, false).unwrap(), empty }
+        SubtractIndex { trees: build_coitree_from_batches(vec![batch], COLS, false).unwrap() }
     }
 
     fn written(dir: &Path, data: &IndexData) -> PathBuf {
@@ -660,9 +649,6 @@ mod tests {
                 assert_eq!(loaded.trees[contig].query_count(first, last), tree.query_count(first, last));
             }
         }
-        assert_eq!(loaded.empty.len(), 2);
-        assert_eq!(&*loaded.empty["chr1"], &[5, 900, 40_000]);
-        assert!(loaded.empty["chr2"].is_empty());
     }
 
     #[test]

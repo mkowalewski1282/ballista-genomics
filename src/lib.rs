@@ -24,6 +24,7 @@
 //! - `index_registry`  - the per-process registry of the current query's indexes
 //! - `runner`          - session configuration, SQL, running, proof of distribution
 //! - `scenario`        - a benchmark scenario -> SQL in the normalized schema
+//! - `streaming_subtract` - subtract streamed over a COITree of df2
 
 pub mod bio_phys_codec;
 pub mod checksum;
@@ -44,6 +45,7 @@ pub mod result_sink;
 pub mod row_range;
 pub mod runner;
 pub mod scenario;
+pub mod streaming_subtract;
 
 pub use dist_payload::{Cols, DistOp, DistPayload, TableRef};
 

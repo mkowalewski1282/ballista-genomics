@@ -133,45 +133,35 @@ def test_merge_compute_stage_is_parallel():
 
 
 # --------------------------------------------------------------------------
-# subtract: TWO-SIDED hash-shuffle pattern (binary node)
+# subtract: the indexed probe, df1 streamed, no repartition by chromosome
 # --------------------------------------------------------------------------
 
 
-def test_subtract_has_two_shuffled_inputs():
-    """
-    SubtractExec is a binary node: `execute(partition)` reaches for the same
-    partition on BOTH sides. Both must therefore be co-partitioned by `chrom`;
-    in the plan this shows up as two separate source stages with a hash shuffle.
-    """
-    txt, stages = _explain("subtract")
-    assert len(stages) >= 3, f"subtract needs >=3 stages:\n{txt}"
-    assert txt.count("partitioning=Hash([chrom") >= 2, (
-        f"both subtract sides should be hash-partitioned by chrom:\n{txt}"
-    )
-
-
-def test_subtract_operator_reads_both_sides_from_network():
-    """SubtractExec must have TWO ShuffleReaderExec as children."""
+def test_subtract_runs_on_the_indexed_probe():
+    """subtract (dist_ops, CSV) reads its inputs in one stage of the indexed probe (dist_ops
+    sorts the result in a second stage - an exchange of the result only): no hash shuffle on
+    the chromosome, no SubtractExec."""
     txt, _ = _explain("subtract")
-    assert "SubtractExec" in txt, txt
-    after = txt[txt.index("SubtractExec"):]
-    # cut off at the end of this stage so that readers from later stages are not counted
-    stage_end = after.find("=========SuccessfulStage")
-    block = after if stage_end == -1 else after[:stage_end]
-    readers = len(HASH_READER_RE.findall(block))
-    assert readers == 2, (
-        f"SubtractExec should read from 2 ShuffleReaderExec (Hash by chrom), "
-        f"found {readers}:\n{block}"
-    )
+    sections = txt.split("=========SuccessfulStage")[1:]
+    assert sum("DataSourceExec" in s for s in sections) == 1, txt
+    assert "IndexedProbeExec: op=subtract" in txt, txt
+    assert "SubtractExec" not in txt and not HASH_READER_RE.search(txt), txt
 
 
-def test_subtract_both_source_stages_are_parallel():
-    """Both source stages (parts_a and parts_b) must be parallel."""
-    txt, stages = _explain("subtract")
-    assert stages[0][1] >= 2 and stages[1][1] >= 2, (
-        f"both source stages should have >=2 partitions:\n{txt}"
+def test_subtract_no_contig_repartition(parquet_dirs, tmp_path):
+    """Parquet, P = 3: one stage of 3 tasks over equal parts of df1, df2 indexed once; nothing is
+    repartitioned by chromosome."""
+    left, right = parquet_dirs
+    txt, stages = _client_explain(
+        ["--op", "subtract", "--left", str(left), "--right", str(right)],
+        tmp_path / "subtract_explain.txt",
+        BIO_TARGET_PARTITIONS="3",
     )
-    assert txt.count("file_groups={2 groups:") >= 2, txt
+    assert stages == [(stages[0][0], 3)], txt
+    assert not re.search(r"Hash\(\[(chrom|contig)", txt), txt
+    assert "RepartitionExec" not in txt and "ShuffleReaderExec" not in txt, txt
+    probe = _probe_line(txt)
+    assert _metric(probe, "index_builds") == 1 and _metric(probe, "index_rows") == 7, txt
 
 
 # --------------------------------------------------------------------------

@@ -31,7 +31,7 @@ use std::time::Instant;
 
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion::common::{DataFusionError, Result, internal_err, not_impl_err};
+use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use datafusion::physical_plan::empty::EmptyExec;
@@ -56,7 +56,8 @@ use futures::{StreamExt, TryStreamExt};
 
 use crate::dist_options::{DistOptions, IndexMode};
 use crate::dist_payload::{Cols, TableRef};
-use crate::index_file::{IndexData, IndexKind, open_index_file, write_index_file};
+use crate::index_file::{IndexData, IndexKind, SubtractIndex, open_index_file, write_index_file};
+use crate::streaming_subtract::subtract_stream;
 use crate::index_lock::{BuildOutcome, DEFAULT_INDEX_WAIT, build_or_wait};
 use crate::index_registry::{IndexKey, query_dir, registry_get_or_init};
 use crate::physical_codec::{INTERVAL_JOIN_ALGORITHM, INTERVAL_JOIN_LOW_MEMORY};
@@ -328,7 +329,12 @@ impl IndexJob {
                     IndexData::Count(Arc::new(build_count_index_from_batches(batches, self.cols.as_refs())?))
                 })
             }
-            other => not_impl_err!("IndexedProbeExec: {other:?} is not supported yet"),
+            ProbeOp::Subtract { .. } => {
+                // Raw bounds (no merging): the streaming subtract cuts with every df2 interval.
+                let batches = collect(Arc::clone(&self.template), Arc::clone(&self.context)).await?;
+                let trees = build_coitree_from_batches(batches, self.cols.as_refs(), false)?;
+                Ok(IndexData::Subtract(Arc::new(SubtractIndex { trees })))
+            }
         }
     }
 
@@ -350,10 +356,7 @@ fn indexed_rows(data: &IndexData) -> usize {
         IndexData::Nearest { batch, .. } => batch.num_rows(),
         IndexData::Coverage(trees) => trees.values().map(|t| coitrees::IntervalTree::len(t)).sum(),
         IndexData::Count(indexes) => indexes.values().map(|i| i.parts().0.len()).sum(),
-        IndexData::Subtract(index) => {
-            index.trees.values().map(|t| coitrees::IntervalTree::len(t)).sum::<usize>()
-                + index.empty.values().map(|e| e.len()).sum::<usize>()
-        }
+        IndexData::Subtract(index) => index.trees.values().map(|t| coitrees::IntervalTree::len(t)).sum(),
     }
 }
 
@@ -383,7 +386,9 @@ fn approx_bytes(data: &IndexData) -> u64 {
         IndexData::Count(indexes) => {
             indexes.values().map(|i| std::mem::size_of_val(i.parts().0) * 2).sum::<usize>() as u64
         }
-        IndexData::Subtract(_) => 0,
+        IndexData::Subtract(index) => {
+            index.trees.values().map(|t| t.raw_parts().node_count * coitrees::node_size::<(), u32>()).sum::<usize>() as u64
+        }
     }
 }
 
@@ -500,8 +505,13 @@ impl ExecutionPlan for IndexedProbeExec {
         let (template, probe, op) = (Arc::clone(&self.template), Arc::clone(&self.probe), self.op);
         let (schema, indexed_cols, probe_cols) =
             (Arc::clone(&self.schema), self.indexed_cols.as_tuple(), self.probe_cols.as_tuple());
+        let probe_cols_struct = self.probe_cols.clone();
         let stream = futures::stream::once(async move {
             let index = job.index().await?;
+            if let (ProbeOp::Subtract { strict }, IndexData::Subtract(index)) = (op, index.as_ref()) {
+                let probe_stream = probe.execute(partition, context)?;
+                return Ok(subtract_stream(probe_stream, Arc::clone(index), probe_cols_struct, strict, schema));
+            }
             let plan = match (op, index.as_ref()) {
                 (ProbeOp::Overlap { .. }, IndexData::Overlap(side)) => {
                     overlap_plan(&template, Arc::clone(side), probe)?

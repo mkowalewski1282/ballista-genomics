@@ -479,6 +479,11 @@ impl TableProvider for DistBioProvider {
                 let op = ProbeOp::Coverage { coverage: *coverage, strict: *strict };
                 Some(self.scan_indexed(state, op, left, lcols, right, rcols, true).await?)
             }
+            // Here `left` is df1 (probed, streamed) and `right` df2 (indexed).
+            DistPayload::Subtract { left, right, lcols, rcols, strict } => {
+                let op = ProbeOp::Subtract { strict: *strict };
+                Some(self.scan_indexed(state, op, right, rcols, left, lcols, true).await?)
+            }
             _ => None,
         };
         let plan = if let Some(plan) = indexed {

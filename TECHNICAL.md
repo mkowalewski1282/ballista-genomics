@@ -335,29 +335,19 @@ ShuffleWriterExec: partitioning: UnknownPartitioning(2), metrics=[output_rows=30
 
 ### 6.3 subtract
 
-`dist_subtract` delegates to `SubtractProvider`. `SubtractExec` has two inputs and its
-`execute(i)` reads partition *i* of both, so both sides must be partitioned by the chromosome into
-the same partitions; DataFusion aligns the two hash repartitions:
-
-```text
-=========SuccessfulStage[stage_id=0, partitions=2]=========
-SortShuffleWriterExec: partitioning=Hash([contig@0], 2)
-  DataSourceExec: file_groups={2 groups: [[.../exons/part-...], ...]}, file_type=parquet
-
-=========SuccessfulStage[stage_id=1, partitions=2]=========
-SortShuffleWriterExec: partitioning=Hash([contig@0], 2)
-  DataSourceExec: file_groups={2 groups: [[.../ex-anno/part-...], ...]}, file_type=parquet
-
-=========SuccessfulStage[stage_id=2, partitions=2]=========
-ShuffleWriterExec: partitioning: UnknownPartitioning(2), metrics=[output_rows=423.6 K, ...]
-  ProjectionExec: expr=[contig@0 as chrom, pos_start@1 as start, pos_end@2 as end]
-    SubtractExec: strict=true
-      ShuffleReaderExec: upstream_stage: 0, partitioning: Hash([contig@0], 2)
-      ShuffleReaderExec: upstream_stage: 1, partitioning: Hash([contig@0], 2)
-```
-
-The two source stages can run at the same time, so the tasks are not always spread evenly over
-the executors (2 and 4 of the 6 tasks in this run).
+One stage of the indexed probe: df2 is indexed - a COITree of its intervals per chromosome
+with their raw bounds (`build_coitree_from_batches`, no merging) - and df1 is streamed in P equal
+parts (`src/streaming_subtract.rs`). For every df1 interval the tree gives the overlapping df2
+intervals (the query narrowed by one under `strict`, as the coverage kernel does), sorted by
+start, and the uncovered fragments are cut with the arithmetic of polars-bio's subtract
+(`strict`: fragments end at `rs`, the cursor resumes at `re`; weak: `rs - 1` and `re + 1`).
+Empty df2 intervals split df1 as in polars-bio (the tree returns them), df2 intervals may overlap
+each other, extra df1 columns follow their row (`take`), start and end are `Int64`. The tree is on
+`i32`: a df1 coordinate outside `i32` is a query error (polars-bio's subtract works on `i64`).
+This replaces the vendored `SubtractExec`, whose `KeyPartitioned` inputs forced a hash shuffle of
+both inputs by chromosome and collected each chromosome whole; it is our own code, checked
+against polars-bio by the oracles (`test_subtract_matches_polars_bio`,
+`test_coverage_subtract_correctness.py`).
 
 ### 6.4 nearest
 

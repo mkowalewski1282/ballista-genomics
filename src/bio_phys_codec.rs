@@ -30,7 +30,7 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, PlanProperties, ReplaceChildrenOptions,
 };
-use datafusion_bio_function_ranges::{MergeExec, SubtractExec};
+use datafusion_bio_function_ranges::MergeExec;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion_proto::physical_plan::{
@@ -50,7 +50,7 @@ use crate::row_range::{with_row_range, FileRowRange, RowRangeParquetSource};
 pub const BIO_PHYS_MAGIC: u32 = 0xD157_0003;
 
 const TAG_MERGE: u8 = 1;
-const TAG_SUBTRACT: u8 = 2;
+// Tag 2 was SubtractExec (replaced by the streaming subtract of `IndexedProbeExec`).
 // Tags 3 and 4 were the nearest and coverage nodes with the indexed table in the plan
 // (replaced by `IndexedProbeExec`, tag 7).
 const TAG_ROW_RANGE_SCAN: u8 = 5;
@@ -116,80 +116,6 @@ fn build_merge_exec(
         cache: placeholder_props(schema),
     };
     recompute_with_children(Arc::new(exec), vec![input])
-}
-
-/// A BINARY node - the first with two children. DataFusion serializes both
-/// subtrees recursively BEFORE calling the codec and passes them in `inputs`,
-/// so we write only the node's own parameters.
-fn build_subtract_exec(
-    left: Arc<dyn ExecutionPlan>,
-    right: Arc<dyn ExecutionPlan>,
-    schema: datafusion::arrow::datatypes::SchemaRef,
-    left_columns: (String, String, String),
-    right_columns: (String, String, String),
-    left_contig_col_idx: usize,
-    strict: bool,
-    has_extra_cols: bool,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let exec = SubtractExec {
-        schema: Arc::clone(&schema),
-        left: Arc::clone(&left),
-        right: Arc::clone(&right),
-        left_columns: Arc::new(left_columns),
-        right_columns: Arc::new(right_columns),
-        left_contig_col_idx,
-        strict,
-        has_extra_cols,
-        cache: placeholder_props(schema),
-    };
-    recompute_with_children(Arc::new(exec), vec![left, right])
-}
-
-fn encode_subtract(sx: &SubtractExec, buf: &mut Vec<u8>) -> Result<()> {
-    write_magic(buf, BIO_PHYS_MAGIC);
-    write_u8(buf, TAG_SUBTRACT);
-    write_bool(buf, sx.strict);
-    write_schema(buf, sx.schema.as_ref())?;
-    write_cols(buf, sx.left_columns.as_ref());
-    write_cols(buf, sx.right_columns.as_ref());
-    write_u32(buf, sx.left_contig_col_idx as u32);
-    // We write `has_extra_cols` EXPLICITLY, even though it could be derived from the
-    // schema (`fields().len() > 3`). Deriving it would duplicate the logic of
-    // SubtractProvider::new and would drift apart for a table with exactly three
-    // columns of different semantics.
-    write_bool(buf, sx.has_extra_cols);
-    Ok(())
-}
-
-fn decode_subtract(
-    buf: &[u8],
-    pos: &mut usize,
-    inputs: &[Arc<dyn ExecutionPlan>],
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let strict = read_bool(buf, pos)?;
-    let schema = read_schema(buf, pos)?;
-    let left_columns = read_cols(buf, pos)?;
-    let right_columns = read_cols(buf, pos)?;
-    let left_contig_col_idx = read_u32(buf, pos)? as usize;
-    let has_extra_cols = read_bool(buf, pos)?;
-    let left = inputs
-        .first()
-        .ok_or_else(|| DataFusionError::Internal("SubtractExec: missing left input".into()))?
-        .clone();
-    let right = inputs
-        .get(1)
-        .ok_or_else(|| DataFusionError::Internal("SubtractExec: missing right input".into()))?
-        .clone();
-    build_subtract_exec(
-        left,
-        right,
-        schema,
-        left_columns,
-        right_columns,
-        left_contig_col_idx,
-        strict,
-        has_extra_cols,
-    )
 }
 
 fn encode_merge(m: &MergeExec, buf: &mut Vec<u8>) -> Result<()> {
@@ -440,9 +366,6 @@ impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
         if let Some(m) = node.downcast_ref::<MergeExec>() {
             return encode_merge(m, buf);
         }
-        if let Some(sx) = node.downcast_ref::<SubtractExec>() {
-            return encode_subtract(sx, buf);
-        }
         if let Some(probe) = node.downcast_ref::<IndexedProbeExec>() {
             return encode_indexed_probe(probe, self, buf);
         }
@@ -470,7 +393,6 @@ impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
         let tag = read_u8(buf, &mut pos)?;
         match tag {
             TAG_MERGE => decode_merge(buf, &mut pos, inputs),
-            TAG_SUBTRACT => decode_subtract(buf, &mut pos, inputs),
             TAG_ROW_RANGE_SCAN => decode_row_range_scan(buf, &mut pos, registry),
             TAG_RESULT_SINK => decode_result_sink(buf, &mut pos, inputs),
             TAG_INDEXED_PROBE => decode_indexed_probe(self, buf, &mut pos, inputs, registry),
