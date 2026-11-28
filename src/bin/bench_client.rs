@@ -13,7 +13,12 @@
 //! - `extra.target_partitions`: the number of session partitions (`BIO_TARGET_PARTITIONS`).
 //!
 //! The result is held in client memory (in the normalized schema, `scenario.rs`) until the
-//! timing ends. Cluster mode as in `dist_ops`:
+//! timing ends - in result mode `full` (the default). `--result-mode count|checksum` is result
+//! mode A: the result stays on the executors, each partition of the last stage returns one row
+//! with its row count (and, in `checksum`, its partial checksum; `result_sink.rs`), and the
+//! client adds them up - nothing of the result is held, `checksum` is `null` in mode `count`,
+//! and `extra.checksum_s` is 0 (the checksum is computed on the executors, inside the timing).
+//! `extra.result_mode` names the mode. Cluster mode as in `dist_ops`:
 //! `BALLISTA_SCHEDULER_URL` -> an external scheduler, unset -> in-process standalone.
 //! `--output` additionally writes the result to Parquet (correctness tests).
 //!
@@ -33,10 +38,14 @@ use ballista_core::extension::SessionConfigExt;
 use ballista_genomics::checksum::Checksum;
 use ballista_genomics::cli::{optional, parse_flags, required};
 use ballista_genomics::cluster::bio_ballista_config;
-use ballista_genomics::runner::{connect_from_env, extract_text, grpc_max_message_bytes, target_partitions};
+use ballista_genomics::dist_options::{DistOptions, ResultMode};
+use ballista_genomics::runner::{
+    connect_with_options, extract_text, grpc_max_message_bytes, target_partitions,
+};
 use ballista_genomics::scenario::Scenario;
 use ballista_genomics::DistOp;
-use datafusion::error::Result;
+use datafusion::arrow::array::{Array, UInt64Array};
+use datafusion::error::{DataFusionError, Result};
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
 use futures::StreamExt;
@@ -44,29 +53,34 @@ use futures::StreamExt;
 const USAGE: &str = "usage:
   bench_client --op <overlap|nearest|coverage|merge|subtract> --left <PATH>
                [--right <PATH>] [--cols <contig,start,end>] [--output <FILE.parquet>]
+               [--result-mode <full|count|checksum>]
   bench_client --op <OPERATION> --checksum <FILE.parquet>
   bench_client --op <OPERATION> --left <PATH> [--right <PATH>] [--cols <contig,start,end>]
-               --explain-analyze <FILE.txt>
+               [--result-mode <full|count|checksum>] --explain-analyze <FILE.txt>
   bench_client --version-info
   PATH: a Parquet (or CSV) file or a directory of them; --right for operations other than merge.
   Default --cols: contig,pos_start,pos_end (databio-8p datasets).
+  --result-mode: full (default) - the whole result to the client; count / checksum - result
+  mode A: one row per partition of the last stage with its row count (and partial checksum),
+  added up by the client (not with --output).
   --checksum: checksum of a file in the normalized schema, without running an operation.
   --explain-analyze: write the EXPLAIN ANALYZE plan (with operator metrics) to a file instead of
   measuring; stdout: {\"explain_bytes\": N}.
   --version-info: Ballista and DataFusion versions and the Ballista settings of the cluster
   configuration, as one JSON line.
   Environment: BALLISTA_SCHEDULER_URL (cluster), BIO_TARGET_PARTITIONS (≥ 2, default 4),
-  BALLISTA_GRPC_MAX_MESSAGE_BYTES (16 MiB .. 4 GiB - 1, default 512 MiB).";
+  BALLISTA_GRPC_MAX_MESSAGE_BYTES (16 MiB .. 4 GiB - 1, default 512 MiB),
+  BIO_INDEX_MODE (shared|local), BIO_OVERLAP_INDEX_SIDE (smaller|right), BIO_INDEX_DIR.";
 
 const DEFAULT_COLS: &str = "contig,pos_start,pos_end";
 
 enum Mode {
     /// One scenario on the engine; optionally writes the result to Parquet.
-    Run { scenario: Scenario, output: Option<String> },
+    Run { scenario: Scenario, output: Option<String>, options: DistOptions },
     /// Only the checksum of a file in the normalized schema.
     Checksum { op: DistOp, file: String },
     /// The scenario's EXPLAIN ANALYZE plan written to a file (an extra, unmeasured run).
-    Explain { scenario: Scenario, file: String },
+    Explain { scenario: Scenario, file: String, options: DistOptions },
     /// Ballista versions and settings from the cluster configuration, without connecting to a cluster.
     VersionInfo,
 }
@@ -74,7 +88,10 @@ enum Mode {
 fn parse(args: &[String]) -> std::result::Result<Mode, String> {
     let flags = parse_flags(
         args,
-        &["--op", "--left", "--right", "--cols", "--output", "--checksum", "--explain-analyze"],
+        &[
+            "--op", "--left", "--right", "--cols", "--output", "--checksum", "--explain-analyze",
+            "--result-mode",
+        ],
         &["--version-info"],
     )?;
     if flags.contains_key("--version-info") {
@@ -89,7 +106,8 @@ fn parse(args: &[String]) -> std::result::Result<Mode, String> {
     let op_name: String = required(&flags, "--op")?;
     let op = DistOp::from_cli(&op_name).ok_or_else(|| format!("unknown operation: {op_name}"))?;
     if let Some(file) = optional::<String>(&flags, "--checksum")? {
-        if let Some(other) = ["--left", "--right", "--cols", "--output", "--explain-analyze"]
+        if let Some(other) =
+            ["--left", "--right", "--cols", "--output", "--explain-analyze", "--result-mode"]
             .into_iter()
             .find(|f| flags.contains_key(*f))
         {
@@ -100,6 +118,11 @@ fn parse(args: &[String]) -> std::result::Result<Mode, String> {
     // An environment variable is also input: an error = exit code 2, before anything starts.
     target_partitions()?;
     grpc_max_message_bytes()?;
+    let result_mode = match optional::<String>(&flags, "--result-mode")? {
+        None => ResultMode::Full,
+        Some(m) => ResultMode::from_cli(&m).ok_or_else(|| format!("unknown result mode: {m}"))?,
+    };
+    let options = DistOptions::from_env()?.with_result_mode(result_mode);
     let cols_raw: String =
         optional(&flags, "--cols")?.unwrap_or_else(|| DEFAULT_COLS.to_string());
     let cols: [String; 3] = cols_raw
@@ -119,10 +142,16 @@ fn parse(args: &[String]) -> std::result::Result<Mode, String> {
     };
     scenario.validate()?;
     let output = optional(&flags, "--output")?;
+    if output.is_some() && result_mode.is_mode_a() {
+        return Err(format!(
+            "--result-mode {} cannot be combined with --output",
+            result_mode.as_str()
+        ));
+    }
     match optional::<String>(&flags, "--explain-analyze")? {
         Some(_) if output.is_some() => Err("--explain-analyze cannot be combined with --output".to_string()),
-        Some(file) => Ok(Mode::Explain { scenario, file }),
-        None => Ok(Mode::Run { scenario, output }),
+        Some(file) => Ok(Mode::Explain { scenario, file, options }),
+        None => Ok(Mode::Run { scenario, output, options }),
     }
 }
 
@@ -157,7 +186,9 @@ fn peak_rss_bytes() -> std::io::Result<u64> {
 
 struct Report {
     rows: u64,
-    checksum: String,
+    /// `None` in result mode `count`.
+    checksum: Option<String>,
+    result_mode: ResultMode,
     t_total_s: f64,
     first_batch_s: f64,
     checksum_s: f64,
@@ -165,8 +196,11 @@ struct Report {
     peak_rss_bytes: u64,
 }
 
-async fn run(scenario: &Scenario, output: Option<&str>) -> Result<Report> {
-    let ctx = connect_from_env().await?;
+async fn run(scenario: &Scenario, output: Option<&str>, options: DistOptions) -> Result<Report> {
+    if options.result_mode.is_mode_a() {
+        return run_result_mode_a(scenario, options).await;
+    }
+    let ctx = connect_with_options(options).await?;
     let target_partitions = ctx.state().config().target_partitions();
     reset_peak_rss()?;
     let t0 = Instant::now();
@@ -194,7 +228,8 @@ async fn run(scenario: &Scenario, output: Option<&str>) -> Result<Report> {
     }
     Ok(Report {
         rows: checksum.rows(),
-        checksum: checksum.hex(),
+        checksum: Some(checksum.hex()),
+        result_mode: ResultMode::Full,
         t_total_s: total.as_secs_f64(),
         first_batch_s: first_batch.unwrap_or(total).as_secs_f64(),
         checksum_s,
@@ -203,12 +238,59 @@ async fn run(scenario: &Scenario, output: Option<&str>) -> Result<Report> {
     })
 }
 
+/// Result mode A: the client receives one row `{rows, checksum}` per partition of the last
+/// stage and adds them up; the timing ends with the last of these rows.
+async fn run_result_mode_a(scenario: &Scenario, options: DistOptions) -> Result<Report> {
+    let mode = options.result_mode;
+    let ctx = connect_with_options(options).await?;
+    let target_partitions = ctx.state().config().target_partitions();
+    reset_peak_rss()?;
+    let t0 = Instant::now();
+    let mut stream = ctx.sql(&scenario.result_mode_sql()).await?.execute_stream().await?;
+    let (mut rows, mut sum) = (0u64, 0u64);
+    let mut first_batch: Option<Duration> = None;
+    while let Some(batch) = stream.next().await {
+        let batch = batch?;
+        first_batch.get_or_insert_with(|| t0.elapsed());
+        let column = |i: usize| {
+            batch.column(i).as_any().downcast_ref::<UInt64Array>().cloned().ok_or_else(|| {
+                DataFusionError::Internal("result mode A: expected UInt64 rows and checksum".into())
+            })
+        };
+        let (part_rows, part_sums) = (column(0)?, column(1)?);
+        for i in 0..batch.num_rows() {
+            rows += part_rows.value(i);
+            if !part_sums.is_null(i) {
+                sum = sum.wrapping_add(part_sums.value(i));
+            }
+        }
+    }
+    let total = t0.elapsed();
+    let checksum = (mode == ResultMode::Checksum)
+        .then(|| Checksum::from_parts(scenario.op, rows, sum).hex());
+    Ok(Report {
+        rows,
+        checksum,
+        result_mode: mode,
+        t_total_s: total.as_secs_f64(),
+        first_batch_s: first_batch.unwrap_or(total).as_secs_f64(),
+        checksum_s: 0.0,
+        target_partitions,
+        peak_rss_bytes: peak_rss_bytes()?,
+    })
+}
+
 /// An extra, unmeasured run: the EXPLAIN ANALYZE plan with operator metrics, written to a
-/// file. Returns the number of bytes written.
-async fn explain(scenario: &Scenario, file: &str) -> Result<usize> {
-    let ctx = connect_from_env().await?;
+/// file. Returns the number of bytes written. In result mode A the plan includes the sink.
+async fn explain(scenario: &Scenario, file: &str, options: DistOptions) -> Result<usize> {
+    let sql = if options.result_mode.is_mode_a() {
+        scenario.result_mode_sql()
+    } else {
+        scenario.sql()
+    };
+    let ctx = connect_with_options(options).await?;
     let batches = ctx
-        .sql(&format!("EXPLAIN ANALYZE {}", scenario.sql()))
+        .sql(&format!("EXPLAIN ANALYZE {sql}"))
         .await?
         .collect()
         .await?;
@@ -263,20 +345,24 @@ async fn main() {
         Mode::Checksum { op, file } => checksum_file(op, &file).await.map(|c| {
             format!("{{\"rows\": {}, \"checksum\": \"{}\"}}", c.rows(), c.hex())
         }),
-        Mode::Explain { scenario, file } => explain(&scenario, &file)
+        Mode::Explain { scenario, file, options } => explain(&scenario, &file, options)
             .await
             .map(|bytes| format!("{{\"explain_bytes\": {bytes}}}")),
         Mode::VersionInfo => Ok(version_info()),
-        Mode::Run { scenario, output } => run(&scenario, output.as_deref()).await.map(|r| {
-            format!(
-                "{{\"rows\": {}, \"checksum\": \"{}\", \"t_total_s\": {:.6}, \
-                 \"phases\": {{\"first_batch_s\": {:.6}}}, \
-                 \"extra\": {{\"target_partitions\": {}, \"checksum_s\": {:.9}}}, \
-                 \"peak_rss_bytes\": {}}}",
-                r.rows, r.checksum, r.t_total_s, r.first_batch_s, r.target_partitions,
-                r.checksum_s, r.peak_rss_bytes
-            )
-        }),
+        Mode::Run { scenario, output, options } => {
+            run(&scenario, output.as_deref(), options).await.map(|r| {
+                let checksum = r.checksum.map_or("null".to_string(), |c| format!("\"{c}\""));
+                format!(
+                    "{{\"rows\": {}, \"checksum\": {}, \"t_total_s\": {:.6}, \
+                     \"phases\": {{\"first_batch_s\": {:.6}}}, \
+                     \"extra\": {{\"target_partitions\": {}, \"checksum_s\": {:.9}, \
+                     \"result_mode\": \"{}\"}}, \
+                     \"peak_rss_bytes\": {}}}",
+                    r.rows, checksum, r.t_total_s, r.first_batch_s, r.target_partitions,
+                    r.checksum_s, r.result_mode.as_str(), r.peak_rss_bytes
+                )
+            })
+        }
     };
     match line {
         Ok(line) => println!("{line}"),

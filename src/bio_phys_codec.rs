@@ -1,6 +1,7 @@
 //! A `PhysicalExtensionCodec` for the range-operation nodes
-//! (`MergeExec`, `SubtractExec`, `NearestExec`, coverage) and for the probe scan with row
-//! ranges (`DataSourceExec` with `RowRangeParquetSource`, see `row_range.rs`).
+//! (`MergeExec`, `SubtractExec`, `NearestExec`, coverage), for the probe scan with row
+//! ranges (`DataSourceExec` with `RowRangeParquetSource`, see `row_range.rs`) and for the
+//! result sink of result mode A (`ResultSinkExec`, see `result_sink.rs`).
 //!
 //! A separate codec, not an extension of `physical_codec.rs`, deliberately: that one is
 //! a VERIFIED artifact (the overlap test depends on it), so
@@ -43,6 +44,9 @@ use datafusion_proto::protobuf::PhysicalPlanNode;
 use crate::codec_io::*;
 use crate::coverage_node::{build_count_overlaps_exec, DistCoverageExec};
 use crate::physical_codec::IntervalJoinPhysicalCodec;
+use crate::dist_options::ResultMode;
+use crate::dist_payload::DistOp;
+use crate::result_sink::{NormalizedColumns, ResultSinkExec};
 use crate::row_range::{with_row_range, FileRowRange, RowRangeParquetSource};
 
 pub const BIO_PHYS_MAGIC: u32 = 0xD157_0003;
@@ -52,6 +56,7 @@ const TAG_SUBTRACT: u8 = 2;
 const TAG_NEAREST: u8 = 3;
 const TAG_COVERAGE: u8 = 4;
 const TAG_ROW_RANGE_SCAN: u8 = 5;
+const TAG_RESULT_SINK: u8 = 6;
 
 #[derive(Debug)]
 pub struct BioRangesPhysicalCodec {
@@ -469,6 +474,39 @@ fn decode_row_range_scan(
     ))
 }
 
+fn encode_result_sink(sink: &ResultSinkExec, buf: &mut Vec<u8>) {
+    write_magic(buf, BIO_PHYS_MAGIC);
+    write_u8(buf, TAG_RESULT_SINK);
+    write_u8(buf, sink.op().tag());
+    write_u8(buf, sink.mode() as u8);
+    write_u32(buf, sink.columns().0.len() as u32);
+    for (source, target) in &sink.columns().0 {
+        write_str(buf, source);
+        write_str(buf, target);
+    }
+}
+
+fn decode_result_sink(
+    buf: &[u8],
+    pos: &mut usize,
+    inputs: &[Arc<dyn ExecutionPlan>],
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let tag = read_u8(buf, pos)?;
+    let op = DistOp::from_tag(tag)
+        .ok_or_else(|| DataFusionError::Internal(format!("ResultSinkExec: invalid operation tag {tag}")))?;
+    let mode = ResultMode::from_tag(read_u8(buf, pos)?)?;
+    let n = read_u32(buf, pos)? as usize;
+    let mut columns = Vec::with_capacity(n);
+    for _ in 0..n {
+        columns.push((read_str(buf, pos)?, read_str(buf, pos)?));
+    }
+    let input = inputs
+        .first()
+        .ok_or_else(|| DataFusionError::Internal("ResultSinkExec: missing input".into()))?
+        .clone();
+    Ok(Arc::new(ResultSinkExec::try_new(input, op, mode, NormalizedColumns(columns))?))
+}
+
 impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
     fn try_encode(
         &self,
@@ -487,6 +525,10 @@ impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
         }
         if let Some(c) = node.downcast_ref::<DistCoverageExec>() {
             return encode_coverage(c, buf);
+        }
+        if let Some(sink) = node.downcast_ref::<ResultSinkExec>() {
+            encode_result_sink(sink, buf);
+            return Ok(());
         }
         if let Some((config, source)) = row_range_scan_parts(&node) {
             return encode_row_range_scan(config, source, buf);
@@ -512,6 +554,7 @@ impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
             TAG_NEAREST => decode_nearest(buf, &mut pos, inputs),
             TAG_COVERAGE => decode_coverage(buf, &mut pos, inputs),
             TAG_ROW_RANGE_SCAN => decode_row_range_scan(buf, &mut pos, registry),
+            TAG_RESULT_SINK => decode_result_sink(buf, &mut pos, inputs),
             other => Err(DataFusionError::Internal(format!(
                 "BioRangesPhysicalCodec: unknown operation tag {other}"
             ))),

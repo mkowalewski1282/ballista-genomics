@@ -10,11 +10,12 @@ use ballista::prelude::SessionContextExt;
 use datafusion::arrow::array::{Array, StringArray};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::config::ConfigOptions;
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::prelude::{SessionConfig, SessionContext as DFSessionContext};
 use datafusion_bio_function_ranges::BioConfig;
 
 use crate::cluster::{bio_ballista_config, bio_session_state};
+use crate::dist_options::DistOptions;
 use crate::dist_payload::DistOp;
 use crate::dist_udtf::DistTableFunction;
 
@@ -99,7 +100,16 @@ pub fn grpc_max_message_bytes() -> std::result::Result<usize, String> {
 /// A bio-enabled Ballista client session with the `dist_*` functions registered:
 /// an external scheduler when an address is given, otherwise in-process standalone.
 /// Prints nothing to stdout - the stdout of `bench_client` is the protocol.
+/// `connect_with_options` with the query options from the environment
+/// (`DistOptions::from_env`, result mode `full`).
 pub async fn connect_from_env() -> Result<DFSessionContext> {
+    let options = DistOptions::from_env().map_err(DataFusionError::Configuration)?;
+    connect_with_options(options).await
+}
+
+/// A client session (remote or standalone, see `scheduler_url`) with the `dist_*` table
+/// functions registered with the given query options.
+pub async fn connect_with_options(options: DistOptions) -> Result<DFSessionContext> {
     // The client session MUST be bio-enabled (new_with_bio), and the configuration must
     // have both codecs - see cluster.rs. The standalone scheduler gets the same state.
     let state = bio_session_state(bio_ballista_config())?;
@@ -108,7 +118,7 @@ pub async fn connect_from_env() -> Result<DFSessionContext> {
         None => DFSessionContext::standalone_with_state(state).await?,
     };
     for o in DistOp::ALL {
-        ctx.register_udtf(o.udtf_name(), Arc::new(DistTableFunction::new(o)));
+        ctx.register_udtf(o.udtf_name(), Arc::new(DistTableFunction::new(o, options.clone())));
     }
     Ok(ctx)
 }

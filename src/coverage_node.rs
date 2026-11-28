@@ -31,9 +31,6 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::Expr;
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::projection::ProjectionExpr;
-use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::{
     ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, InputDistributionRequirements,
@@ -46,6 +43,7 @@ use datafusion_bio_function_ranges::{
 };
 
 use crate::dist_payload::TableRef;
+use crate::dist_provider::project_columns;
 use crate::row_range::row_range_scan;
 
 /// Builds the vendored node from an explicitly given batch of the left table.
@@ -322,18 +320,8 @@ impl TableProvider for DistCoverageProvider {
         // 3. `scan` must return the projected schema: DataFusion plans the columns above the
         //    scan by their positions in it. Without this, a probe table with columns beyond the
         //    three interval columns (the CSV test data: `name`) shifted `coverage` to the
-        //    position of `name`. Selecting columns does not copy data.
-        match projection {
-            Some(indices) => {
-                let schema = plan.schema();
-                let exprs = indices.iter().map(|&i| {
-                    let name = schema.field(i).name();
-                    ProjectionExpr::new(Arc::new(Column::new(name, i)), name.clone())
-                });
-                Ok(Arc::new(ProjectionExec::try_new(exprs, plan)?))
-            }
-            None => Ok(plan),
-        }
+        //    position of `name`.
+        project_columns(plan, projection)
     }
 }
 

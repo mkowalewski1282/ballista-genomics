@@ -21,7 +21,10 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::Expr;
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::projection::ProjectionExpr;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::joins::PartitionMode;
 use datafusion::prelude::{CsvReadOptions, ParquetReadOptions, SessionContext as DFSessionContext};
 use datafusion_bio_function_ranges::{
@@ -31,24 +34,29 @@ use datafusion_bio_function_ranges::{
 
 use crate::broadcast::check_broadcast_fits;
 use crate::coverage_node::DistCoverageProvider;
-use crate::dist_payload::{DistPayload, TableRef};
+use crate::dist_payload::{DistPayload, DistQuery, TableRef};
+use crate::result_sink::{normalized_columns, result_mode_schema, ResultSinkExec};
 use crate::physical_codec::{INTERVAL_JOIN_ALGORITHM, INTERVAL_JOIN_LOW_MEMORY};
 use crate::runner::{bio_session_config, grpc_max_message_bytes};
 
 pub struct DistBioProvider {
     inner: Arc<dyn TableProvider>,
-    payload: DistPayload,
+    query: DistQuery,
 }
 
 impl fmt::Debug for DistBioProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "DistBioProvider({:?})", self.payload)
+        write!(f, "DistBioProvider({:?})", self.query)
     }
 }
 
 impl DistBioProvider {
     pub fn payload(&self) -> &DistPayload {
-        &self.payload
+        &self.query.payload
+    }
+
+    pub fn query(&self) -> &DistQuery {
+        &self.query
     }
 
     /// Builds its own, one-off bio session (it does not share state with the query's
@@ -65,14 +73,15 @@ impl DistBioProvider {
     /// the number of partitions on which the scheduler's `EnsureRequirements` rule later bases
     /// its decision to insert a shuffle. A configuration mismatch between these two places
     /// silently broke the distribution.
-    pub async fn build(payload: DistPayload) -> Result<Self> {
+    pub async fn build(query: DistQuery) -> Result<Self> {
+        let payload = &query.payload;
         let session = Arc::new(DFSessionContext::new_with_bio(bio_session_config()));
 
         for t in payload.tables() {
             register_source(&session, t).await?;
         }
 
-        let inner: Arc<dyn TableProvider> = match &payload {
+        let inner: Arc<dyn TableProvider> = match payload {
             DistPayload::Overlap {
                 left,
                 right,
@@ -175,8 +184,28 @@ impl DistBioProvider {
             }
         };
 
-        Ok(Self { inner, payload })
+        Ok(Self { inner, query })
     }
+}
+
+/// `plan` restricted to the columns `projection` selects (`TableProvider::scan` must return
+/// the projected schema). Selecting columns does not copy data.
+pub(crate) fn project_columns(
+    plan: Arc<dyn ExecutionPlan>,
+    projection: Option<&Vec<usize>>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let Some(indices) = projection else {
+        return Ok(plan);
+    };
+    let schema = plan.schema();
+    if indices.iter().copied().eq(0..schema.fields().len()) {
+        return Ok(plan);
+    }
+    let exprs = indices.iter().map(|&i| {
+        let name = schema.field(i).name();
+        ProjectionExpr::new(Arc::new(Column::new(name, i)), name.clone())
+    });
+    Ok(Arc::new(ProjectionExec::try_new(exprs, plan)?))
 }
 
 /// Registers a table's data source in the receiver's session. The format is recognized from
@@ -266,8 +295,13 @@ fn collect_left_at_planning(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn Exec
 
 #[async_trait]
 impl TableProvider for DistBioProvider {
+    /// In result mode A the table is the sink's rows `{rows, checksum}`.
     fn schema(&self) -> SchemaRef {
-        self.inner.schema()
+        if self.query.options.result_mode.is_mode_a() {
+            result_mode_schema()
+        } else {
+            self.inner.schema()
+        }
     }
 
     fn table_type(&self) -> TableType {
@@ -281,13 +315,26 @@ impl TableProvider for DistBioProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let plan = self.inner.scan(state, projection, filters, limit).await?;
+        let mode = self.query.options.result_mode;
+        // In result mode A the projection and the limit refer to the sink's rows, not to the
+        // operation's result: the operation is planned whole and the sink goes on top.
+        let plan = if mode.is_mode_a() {
+            self.inner.scan(state, None, filters, None).await?
+        } else {
+            self.inner.scan(state, projection, filters, limit).await?
+        };
         let plan = collect_left_at_planning(plan)?;
         // The broadcast guard: physical planning happens in the scheduler, so the error
         // reaches the client as a query error instead of hanging the query when tasks
         // are sent to the executors.
         let grpc_limit = grpc_max_message_bytes().map_err(DataFusionError::Configuration)?;
         check_broadcast_fits(&plan, grpc_limit)?;
-        Ok(plan)
+        if !mode.is_mode_a() {
+            return Ok(plan);
+        }
+        let payload = &self.query.payload;
+        let columns = normalized_columns(payload.op(), payload.cols());
+        let sink = Arc::new(ResultSinkExec::try_new(plan, payload.op(), mode, columns)?);
+        project_columns(sink, projection)
     }
 }

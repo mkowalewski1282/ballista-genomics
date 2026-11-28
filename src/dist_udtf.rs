@@ -11,17 +11,21 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::Expr;
 use datafusion::scalar::ScalarValue;
 
-use crate::dist_payload::{Cols, DistOp, DistPayload, TableRef};
+use crate::dist_options::{fresh_query_id, DistOptions};
+use crate::dist_payload::{Cols, DistOp, DistPayload, DistQuery, TableRef};
 use crate::dist_provider::DistBioProvider;
 
+/// `options` are the client's query options; every call (every query) gets a fresh
+/// `query_id` on top of them.
 #[derive(Debug)]
 pub struct DistTableFunction {
     op: DistOp,
+    options: DistOptions,
 }
 
 impl DistTableFunction {
-    pub fn new(op: DistOp) -> Self {
-        Self { op }
+    pub fn new(op: DistOp, options: DistOptions) -> Self {
+        Self { op, options }
     }
 }
 
@@ -230,10 +234,14 @@ impl TableFunctionImpl for DistTableFunction {
             DistOp::Coverage => parse_coverage(args)?,
         };
 
+        let query = DistQuery {
+            payload,
+            options: self.options.clone().with_query_id(fresh_query_id()),
+        };
         // TableFunctionImpl::call is synchronous, while building the provider requires
         // async - the same pattern the vendored crate itself uses (table_function.rs).
         let provider = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(DistBioProvider::build(payload))
+            tokio::runtime::Handle::current().block_on(DistBioProvider::build(query))
         })?;
 
         Ok(Arc::new(provider))

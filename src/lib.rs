@@ -12,10 +12,12 @@
 //! - `cli`             - strict flag parsing shared by the binaries
 //! - `cluster`         - codecs and session state shared by the client and the nodes
 //! - `coverage_node`   - `DistCoverageExec`/`DistCoverageProvider`
-//! - `dist_payload`    - `DistOp`, `DistPayload`: constructor parameters of the operations
+//! - `dist_options`    - `DistOptions`: result mode and index options of a query
+//! - `dist_payload`    - `DistOp`, `DistPayload`, `DistQuery`: parameters of the operations
 //! - `dist_provider`   - `DistBioProvider`: a TableProvider wrapping the vendored provider
 //! - `logical_codec`   - `BioDistLogicalCodec`: provider serialization (client -> scheduler)
 //! - `physical_codec`  - `IntervalJoinPhysicalCodec`: IntervalJoinExec serialization
+//! - `result_sink`     - `ResultSinkExec`: result mode A (row count and checksum per partition)
 //! - `row_range`       - equal split of the probe input into row ranges (`RowRangeParquetSource`)
 //! - `dist_udtf`       - registration of the operations as SQL table functions
 //! - `runner`          - session configuration, SQL, running, proof of distribution
@@ -28,11 +30,13 @@ pub mod cli;
 pub mod cluster;
 pub mod codec_io;
 pub mod coverage_node;
+pub mod dist_options;
 pub mod dist_payload;
 pub mod dist_provider;
 pub mod dist_udtf;
 pub mod logical_codec;
 pub mod physical_codec;
+pub mod result_sink;
 pub mod row_range;
 pub mod runner;
 pub mod scenario;
