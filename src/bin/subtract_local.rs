@@ -35,7 +35,7 @@ async fn main() -> Result<()> {
     for batch in &result {
         println!(
             "{}",
-            datafusion::arrow::util::pretty::pretty_format_batches(&[batch.clone()])?
+            datafusion::arrow::util::pretty::pretty_format_batches(std::slice::from_ref(batch))?
         );
     }
 

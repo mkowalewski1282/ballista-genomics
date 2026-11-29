@@ -3,6 +3,8 @@ use std::sync::Arc;
 
 use ahash::AHashMap;
 use coitrees::{COITree, Interval, IntervalTree};
+// LOGIC PATCH (ballista-genomics): arrays owned or borrowed from a mapped index file.
+use coitrees::SliceStorage;
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::Result;
@@ -17,9 +19,12 @@ use crate::filter_op::FilterOp;
 
 type IntervalHashMap = AHashMap<String, Vec<Interval<()>>>;
 
+// LOGIC PATCH (ballista-genomics): the arrays are `SliceStorage` (owned, or borrowed from a
+// mapped index file) instead of `Vec`; they dereference to the same slices, so the counting is
+// unchanged. See vendor/PATCH.md, "LOGIC PATCHES".
 pub struct CountOverlapIndex {
-    starts: Vec<i32>,
-    ends: Vec<i32>,
+    starts: SliceStorage<i32>,
+    ends: SliceStorage<i32>,
 }
 
 impl CountOverlapIndex {
@@ -35,7 +40,30 @@ impl CountOverlapIndex {
         starts.sort_unstable();
         ends.sort_unstable();
 
-        Self { starts, ends }
+        // LOGIC PATCH (ballista-genomics): built arrays are owned, as upstream.
+        Self {
+            starts: SliceStorage::owned(starts),
+            ends: SliceStorage::owned(ends),
+        }
+    }
+
+    /// LOGIC PATCH (ballista-genomics): an index from its two sorted arrays, as `parts()`
+    /// gives them (one start and one end per interval).
+    pub fn from_parts(starts: SliceStorage<i32>, ends: SliceStorage<i32>) -> Result<Self> {
+        if starts.len() != ends.len() {
+            return datafusion::common::exec_err!(
+                "CountOverlapIndex::from_parts: {} starts but {} ends",
+                starts.len(),
+                ends.len()
+            );
+        }
+        Ok(Self { starts, ends })
+    }
+
+    /// LOGIC PATCH (ballista-genomics): the sorted interval starts and ends, for writing the
+    /// index to an index file.
+    pub fn parts(&self) -> (&[i32], &[i32]) {
+        (&self.starts, &self.ends)
     }
 
     /// Count indexed intervals overlapping the query range.

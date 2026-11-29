@@ -10,11 +10,12 @@ use ballista::prelude::SessionContextExt;
 use datafusion::arrow::array::{Array, StringArray};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::config::ConfigOptions;
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::prelude::{SessionConfig, SessionContext as DFSessionContext};
 use datafusion_bio_function_ranges::BioConfig;
 
 use crate::cluster::{bio_ballista_config, bio_session_state};
+use crate::dist_options::DistOptions;
 use crate::dist_payload::DistOp;
 use crate::dist_udtf::DistTableFunction;
 
@@ -43,15 +44,18 @@ pub fn scheduler_url() -> Option<String> {
 /// The target number of partitions (`target_partitions`) for ALL sessions - the client,
 /// scheduler, executors and the providers' internal sessions. For parallelism P the benchmark
 /// orchestrator sets it to `max(P, 2)` (one executor per CPU with one slot each; values below 2
-/// are rejected because DataFusion skips hash repartitioning at 1 partition) in the environment
+/// are rejected, see `target_partitions`) in the environment
 /// of every cluster process and of the client - a mismatch between processes would silently
 /// break the distribution (see `bio_session_config`). Unset or empty -> 4 (the value used
 /// before it became configurable).
 pub const TARGET_PARTITIONS_ENV: &str = "BIO_TARGET_PARTITIONS";
 pub const DEFAULT_TARGET_PARTITIONS: usize = 4;
 
-/// The value of `BIO_TARGET_PARTITIONS`: an integer >= 2 (at 1 DataFusion does not insert
-/// hash repartitioning - see `bio_session_config`). The binaries validate it at start-up.
+/// The value of `BIO_TARGET_PARTITIONS`: an integer >= 2. The binaries validate it at start-up.
+/// The bound comes from plans with a hash shuffle by chromosome, which DataFusion does not insert
+/// at 1 partition (so they ran in one stage). The plans of the operations no longer shuffle by
+/// chromosome (equal row ranges, `row_range.rs`) and would be correct at 1; the bound is kept so
+/// that the binaries and the benchmark's `max(P, 2)` mapping stay as they are.
 pub fn target_partitions() -> std::result::Result<usize, String> {
     match std::env::var(TARGET_PARTITIONS_ENV) {
         Ok(v) if !v.is_empty() => v
@@ -63,14 +67,10 @@ pub fn target_partitions() -> std::result::Result<usize, String> {
     }
 }
 
-/// The gRPC message size limit (bytes) of the client, scheduler and executors.
-/// The plan of a stage with a broadcast (nearest, coverage) carries the whole broadcast table.
-/// Ballista 55 encodes the plan separately for each task and sends the tasks assigned to an
-/// executor in one round as a single message (`launch_multi_task`), so the message carries one
-/// copy of the table per such task - at most as many copies as the executor has slots (Ballista
-/// 53: one copy per executor and stage). Ballista's default of 16 MiB does not fit the pairs
-/// 2-7 and 7-0 (the query hung). The orchestrator passes the same value to all cluster
-/// processes and to the client.
+/// The gRPC message size limit (bytes) of the client, scheduler and executors. Task plans
+/// carry no data (a few KB, `indexed_probe.rs`); the limit was raised when nearest and coverage
+/// still carried the indexed table in the plan, and is kept so that all processes agree on it.
+/// The orchestrator passes the same value to all cluster processes and to the client.
 pub const GRPC_MAX_MESSAGE_ENV: &str = "BALLISTA_GRPC_MAX_MESSAGE_BYTES";
 pub const DEFAULT_GRPC_MAX_MESSAGE_BYTES: usize = 512 * 1024 * 1024;
 /// The smallest allowed value - Ballista's default limit; a lower one would break ordinary messages.
@@ -99,7 +99,16 @@ pub fn grpc_max_message_bytes() -> std::result::Result<usize, String> {
 /// A bio-enabled Ballista client session with the `dist_*` functions registered:
 /// an external scheduler when an address is given, otherwise in-process standalone.
 /// Prints nothing to stdout - the stdout of `bench_client` is the protocol.
+/// `connect_with_options` with the query options from the environment
+/// (`DistOptions::from_env`, result mode `full`).
 pub async fn connect_from_env() -> Result<DFSessionContext> {
+    let options = DistOptions::from_env().map_err(DataFusionError::Configuration)?;
+    connect_with_options(options).await
+}
+
+/// A client session (remote or standalone, see `scheduler_url`) with the `dist_*` table
+/// functions registered with the given query options.
+pub async fn connect_with_options(options: DistOptions) -> Result<DFSessionContext> {
     // The client session MUST be bio-enabled (new_with_bio), and the configuration must
     // have both codecs - see cluster.rs. The standalone scheduler gets the same state.
     let state = bio_session_state(bio_ballista_config())?;
@@ -108,7 +117,7 @@ pub async fn connect_from_env() -> Result<DFSessionContext> {
         None => DFSessionContext::standalone_with_state(state).await?,
     };
     for o in DistOp::ALL {
-        ctx.register_udtf(o.udtf_name(), Arc::new(DistTableFunction::new(o)));
+        ctx.register_udtf(o.udtf_name(), Arc::new(DistTableFunction::new(o, options.clone())));
     }
     Ok(ctx)
 }
@@ -122,13 +131,7 @@ pub async fn connect_from_env() -> Result<DFSessionContext> {
 /// later bases the decision whether to insert a shuffle.
 /// A mismatch between these configurations silently broke the distribution.
 ///
-/// `target_partitions >= 2` is REQUIRED, not cosmetic: with
-/// `target_partitions == 1` DataFusion does not insert hash repartitioning at all
-/// (`ensure_requirements/enforce_distribution.rs`, `ensure_distribution`: a single-partition
-/// input already satisfies a hash requirement and `target_partitions > child_partitions` is
-/// false, so no `RepartitionExec` is added), so the query would compute correctly but in ONE
-/// stage - and the claim of distribution would be empty. There is no visible symptom;
-/// it is detectable only through `EXPLAIN ANALYZE`. Value: `BIO_TARGET_PARTITIONS` (4 by default).
+/// `target_partitions >= 2`: see `target_partitions`.
 ///
 /// We register `BioConfig::default()` explicitly, even though `new_with_bio()` does not
 /// require it - so that `interval_join_algorithm = Coitrees` and
@@ -168,25 +171,22 @@ pub fn op_definition(op: DistOp) -> OpSpec {
         },
         DistOp::Merge => OpSpec {
             // The data is deliberately split into TWO files (data/parts_a/): the overlapping
-            // gene_A1=[100,200) and gene_A2=[150,300) are in DIFFERENT files, so the
-            // correct result [100,300) appears ONLY if the hash shuffle by chrom
-            // actually moved rows between partitions. Otherwise MergeExec would merge
-            // them separately and return two intervals instead of one - the
-            // correctness test would fail loudly.
+            // gene_A1=[100,200) and gene_A2=[150,300) are in DIFFERENT files, so they are in
+            // different parts, and the correct result [100,300) appears ONLY if the second
+            // phase glues the parts' merged intervals (`two_phase_merge.rs`). Otherwise the
+            // result would have two intervals instead of one - the correctness test would fail
+            // loudly.
             sql: "SELECT * FROM dist_merge('intervals_a', 'data/parts_a', \
                                            'chrom', 'start', 'end', 0, 'strict') \
                   ORDER BY chrom, start"
                 .to_string(),
             output_csv: "dist_merge_result.csv",
             explain_txt: "dist_merge_explain.txt",
-            title: "dist_merge, fully distributed (hash shuffle by chrom)",
+            title: "dist_merge, fully distributed (two phases, no shuffle of the input)",
         },
         DistOp::Subtract => OpSpec {
-            // A BINARY node: both sides must be co-partitioned by chrom,
-            // because SubtractExec::execute(partition) reads the SAME partition from
-            // the left and the right side. DataFusion enforces this through needs_alignment
-            // (when at least one child requires a hash, all hash-distributed children
-            // get hash_necessary=true) - hence the expected 2x Hash([chrom ...) in the plan.
+            // df2 (intervals_b) is indexed once, df1 is streamed in equal parts through the
+            // index (`streaming_subtract.rs`): one stage, no shuffle of either input.
             sql: "SELECT * FROM dist_subtract('intervals_a', 'data/parts_a', \
                                               'intervals_b', 'data/parts_b', \
                                               'chrom', 'start', 'end', 'strict') \
@@ -194,20 +194,17 @@ pub fn op_definition(op: DistOp) -> OpSpec {
                 .to_string(),
             output_csv: "dist_subtract_result.csv",
             explain_txt: "dist_subtract_explain.txt",
-            title: "dist_subtract, fully distributed (two-sided hash shuffle)",
+            title: "dist_subtract, fully distributed (indexed df2, df1 in equal parts)",
         },
         DistOp::Nearest => OpSpec {
-            // The BROADCAST pattern, not a hash shuffle: NearestExec does not override
-            // required_input_distribution(), so it does not request repartitioning. The left
-            // (indexed) table travels IN FULL in the plan payload to every
-            // executor, and parallelism comes from partitioning the RIGHT
-            // side. The arguments (k=1, include_overlaps, compute_distance, 'strict')
+            // The indexed probe (indexed_probe.rs): the left (indexed) table is indexed once,
+            // the RIGHT side is read in equal parts, one stage. The arguments (k=1, include_overlaps, compute_distance, 'strict')
             // mirror nearest_local.rs 1:1; 'strict' = 0-based data.
             //
             // ORIENTATION: the result has ONE row per row of the RIGHT table, with the
             // nearest neighbour from the left - the opposite of pb.nearest(A, B), which gives
             // a row per interval of A. Therefore A is the right (queried) side and B the left
-            // (indexed, broadcast) one. The sides used to be swapped, and the agreement test
+            // (indexed) one. The sides used to be swapped, and the agreement test
             // with pb passed by accident (5 x 5 intervals, all distances 0).
             sql: "SELECT * FROM dist_nearest('intervals_b', 'data/parts_b', \
                                              'intervals_a', 'data/parts_a', \
@@ -217,7 +214,7 @@ pub fn op_definition(op: DistOp) -> OpSpec {
                 .to_string(),
             output_csv: "dist_nearest_result.csv",
             explain_txt: "dist_nearest_explain.txt",
-            title: "dist_nearest, fully distributed (broadcast of the left table)",
+            title: "dist_nearest, fully distributed (indexed probe)",
         },
         DistOp::Coverage => OpSpec {
             // REVERSED ARGUMENT CONVENTION (see coverage_local.rs):
@@ -233,7 +230,7 @@ pub fn op_definition(op: DistOp) -> OpSpec {
                 .to_string(),
             output_csv: "dist_coverage_result.csv",
             explain_txt: "dist_coverage_explain.txt",
-            title: "dist_coverage, fully distributed (broadcast + carrier node)",
+            title: "dist_coverage, fully distributed (indexed probe)",
         },
     }
 }
@@ -260,7 +257,7 @@ pub async fn run(op: DistOp) -> Result<()> {
     for batch in &result {
         println!(
             "{}",
-            datafusion::arrow::util::pretty::pretty_format_batches(&[batch.clone()])?
+            datafusion::arrow::util::pretty::pretty_format_batches(std::slice::from_ref(batch))?
         );
     }
     println!("============================================================");
@@ -292,6 +289,8 @@ pub async fn run(op: DistOp) -> Result<()> {
         Err(e) => eprintln!("WARNING: EXPLAIN ANALYZE could not be parsed: {e}"),
     }
 
+    // The queries of this client have finished: their index files are no longer needed.
+    crate::dist_udtf::remove_issued_index_dirs();
     Ok(())
 }
 

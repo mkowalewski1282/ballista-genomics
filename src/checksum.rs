@@ -87,8 +87,20 @@ impl Checksum {
         Ok(())
     }
 
+    /// A checksum assembled from partial results: the checksum is a sum of row hashes modulo
+    /// 2^64, so partial sums of disjoint parts of the result add up with `wrapping_add`
+    /// (result mode A: one partial sum per partition, added by the client).
+    pub fn from_parts(op: DistOp, rows: u64, sum: u64) -> Self {
+        Self { op, sum, rows }
+    }
+
     pub fn rows(&self) -> u64 {
         self.rows
+    }
+
+    /// The sum of the row hashes so far (modulo 2^64).
+    pub fn sum(&self) -> u64 {
+        self.sum
     }
 
     pub fn hex(&self) -> String {

@@ -22,6 +22,7 @@ Run: pytest tests/test_ballista_distribution_evidence.py -v
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -77,248 +78,133 @@ def _explain(op: str) -> tuple[str, list[tuple[int, int]]]:
 
 
 # --------------------------------------------------------------------------
-# merge: hash-shuffle pattern (the strongest evidence of distribution)
+# merge: two phases, no shuffle by chromosome
 # --------------------------------------------------------------------------
 
 
-def test_merge_plan_is_split_into_stages():
-    """The plan must be cut into stages; otherwise there was no shuffle at all."""
-    txt, stages = _explain("merge")
-    assert len(stages) >= 2, f"merge ran in a single stage:\n{txt}"
+def test_merge_two_stages_no_contig_hash(parquet_dirs, tmp_path):
+    """Parquet, P = 3: exactly two stages - the equal parts merged in parallel (3 tasks), then
+    one task gluing the sorted partial results; nothing is hashed by chromosome."""
+    left, _ = parquet_dirs
+    txt, stages = _client_explain(["--op", "merge", "--left", str(left)], tmp_path / "merge_explain.txt",
+                                  BIO_TARGET_PARTITIONS="3")
+    assert [p for _, p in stages] == [3, 1], txt
+    assert not re.search(r"Hash\(\[(chrom|contig)", txt), txt
+    first, second = txt.split("=========SuccessfulStage")[1:]
+    assert "PartialMergeExec" in first and "DataSourceExec" in first and "rows_per_partition=[4, 4, 4]" in first, txt
+    assert "FinalMergeExec" in second and "ResultSinkExec" in second and "DataSourceExec" not in second, txt
 
 
-def test_merge_has_hash_shuffle_on_contig():
-    """
-    The shuffle must be HASH-based ON THE CONTIG COLUMN, not round-robin.
-    This is a necessary condition for correctness: rows of the same chromosome
-    must land in the same partition so that MergeExec can merge them.
-    """
+def test_merge_runs_in_two_phases():
+    """merge (dist_ops, CSV): the inputs are read once, by the partial merges; no MergeExec node
+    and no hash shuffle."""
     txt, _ = _explain("merge")
-    assert re.search(r"ShuffleWriterExec: partitioning=Hash\(\[chrom", txt), txt
-
-
-def test_merge_operator_reads_from_network():
-    """
-    MergeExec must have ShuffleReaderExec as its source, i.e. consume data
-    FROM THE NETWORK (from another stage), not from a local file scan.
-    """
-    txt, _ = _explain("merge")
-    assert "MergeExec" in txt, txt
-    merge_pos = txt.index("MergeExec")
-    after = txt[merge_pos:]
-    assert "ShuffleReaderExec" in after, (
-        f"MergeExec does not read from ShuffleReaderExec - no real shuffle:\n{txt}"
-    )
-    assert HASH_READER_RE.search(after), after
-
-
-def test_merge_source_stage_is_parallel():
-    """
-    The source stage must have >1 partitions, and the scan must see both input
-    files as separate groups. Without this the correctness test (overlapping
-    gene_A1/gene_A2 in different files) would not test distribution.
-    """
-    txt, stages = _explain("merge")
-    assert stages[0][1] >= 2, f"source stage is not parallel:\n{txt}"
-    assert re.search(r"file_groups=\{2 groups:", txt), (
-        f"both parts_a/ files should be read as separate groups:\n{txt}"
-    )
-
-
-def test_merge_compute_stage_is_parallel():
-    """The stage that runs MergeExec must have >1 partitions."""
-    txt, stages = _explain("merge")
-    assert max(p for _, p in stages) > 1, f"all stages have a single partition:\n{txt}"
+    assert "PartialMergeExec" in txt and "FinalMergeExec" in txt, txt
+    nodes = [line.strip().split(":")[0] for line in txt.splitlines()]
+    assert "MergeExec" not in nodes and not HASH_READER_RE.search(txt), txt
 
 
 # --------------------------------------------------------------------------
-# subtract: TWO-SIDED hash-shuffle pattern (binary node)
+# subtract: the indexed probe, df1 streamed, no repartition by chromosome
 # --------------------------------------------------------------------------
 
 
-def test_subtract_has_two_shuffled_inputs():
-    """
-    SubtractExec is a binary node: `execute(partition)` reaches for the same
-    partition on BOTH sides. Both must therefore be co-partitioned by `chrom`;
-    in the plan this shows up as two separate source stages with a hash shuffle.
-    """
-    txt, stages = _explain("subtract")
-    assert len(stages) >= 3, f"subtract needs >=3 stages:\n{txt}"
-    assert txt.count("partitioning=Hash([chrom") >= 2, (
-        f"both subtract sides should be hash-partitioned by chrom:\n{txt}"
-    )
-
-
-def test_subtract_operator_reads_both_sides_from_network():
-    """SubtractExec must have TWO ShuffleReaderExec as children."""
+def test_subtract_runs_on_the_indexed_probe():
+    """subtract (dist_ops, CSV) reads its inputs in one stage of the indexed probe (dist_ops
+    sorts the result in a second stage - an exchange of the result only): no hash shuffle on
+    the chromosome, no SubtractExec."""
     txt, _ = _explain("subtract")
-    assert "SubtractExec" in txt, txt
-    after = txt[txt.index("SubtractExec"):]
-    # cut off at the end of this stage so that readers from later stages are not counted
-    stage_end = after.find("=========SuccessfulStage")
-    block = after if stage_end == -1 else after[:stage_end]
-    readers = len(HASH_READER_RE.findall(block))
-    assert readers == 2, (
-        f"SubtractExec should read from 2 ShuffleReaderExec (Hash by chrom), "
-        f"found {readers}:\n{block}"
-    )
+    sections = txt.split("=========SuccessfulStage")[1:]
+    assert sum("DataSourceExec" in s for s in sections) == 1, txt
+    assert "IndexedProbeExec: op=subtract" in txt, txt
+    assert "SubtractExec" not in txt and not HASH_READER_RE.search(txt), txt
 
 
-def test_subtract_both_source_stages_are_parallel():
-    """Both source stages (parts_a and parts_b) must be parallel."""
-    txt, stages = _explain("subtract")
-    assert stages[0][1] >= 2 and stages[1][1] >= 2, (
-        f"both source stages should have >=2 partitions:\n{txt}"
+def test_subtract_no_contig_repartition(parquet_dirs, tmp_path):
+    """Parquet, P = 3: one stage of 3 tasks over equal parts of df1, df2 indexed once; nothing is
+    repartitioned by chromosome."""
+    left, right = parquet_dirs
+    txt, stages = _client_explain(
+        ["--op", "subtract", "--left", str(left), "--right", str(right)],
+        tmp_path / "subtract_explain.txt",
+        BIO_TARGET_PARTITIONS="3",
     )
-    assert txt.count("file_groups={2 groups:") >= 2, txt
+    assert stages == [(stages[0][0], 3)], txt
+    assert not re.search(r"Hash\(\[(chrom|contig)", txt), txt
+    assert "RepartitionExec" not in txt and "ShuffleReaderExec" not in txt, txt
+    probe = _probe_line(txt)
+    assert _metric(probe, "index_builds") == 1 and _metric(probe, "index_rows") == 7, txt
 
 
 # --------------------------------------------------------------------------
-# nearest: BROADCAST pattern (parallelism on the right side, no shuffle)
+# nearest, coverage: the indexed probe, no table in the plan
 # --------------------------------------------------------------------------
 
 
-def test_nearest_is_broadcast_not_shuffle():
-    """
-    NearestExec does not override `required_input_distribution()`, so a hash
-    shuffle does NOT occur and should not. The evidence of distribution here is
-    a different pattern: parallelism on the right-table side plus the left table
-    carried in the plan payload.
-    """
-    txt, stages = _explain("nearest")
-    assert "NearestExec" in txt, txt
-    assert not re.search(r"partitioning=Hash\(", txt), (
-        f"nearest should not have a hash shuffle (broadcast pattern):\n{txt}"
-    )
+@pytest.mark.parametrize("op", ["nearest", "coverage"])
+def test_operation_runs_on_the_indexed_probe(op):
+    """nearest and coverage (dist_ops, CSV) run as one stage of the indexed probe; the indexed
+    table no longer travels in the plan (no broadcast node, no data in the task)."""
+    txt, stages = _explain(op)
+    assert len(stages) >= 1, txt
+    assert f"IndexedProbeExec: op={op}" in txt, txt
+    for node in ("NearestExec", "DistCoverageExec", "broadcast_rows", "RoundRobinBatch"):
+        assert node not in txt, f"{node} in the plan:\n{txt}"
 
 
-def test_nearest_compute_stage_is_parallel():
-    """NearestExec must run on >1 partitions (parallelism from the right side)."""
-    txt, stages = _explain("nearest")
-    assert max(p for _, p in stages) >= 2, (
-        f"NearestExec does not run in parallel:\n{txt}"
+@pytest.mark.parametrize("op", ["nearest", "coverage"])
+def test_nearest_coverage_single_stage_one_build(op, parquet_dirs, tmp_path):
+    """Index mode shared, P = 3: one stage of 3 tasks (probe scan -> indexed probe -> sink), the
+    index of df2 (B: 7 rows) built by exactly one task."""
+    left, right = parquet_dirs
+    txt, stages = _client_explain(
+        ["--op", op, "--left", str(left), "--right", str(right)],
+        tmp_path / f"{op}_explain.txt",
+        BIO_TARGET_PARTITIONS="3", BIO_INDEX_MODE="shared",
     )
-    assert re.search(r"file_groups=\{2 groups:", txt), (
-        f"the right table should be read as 2 separate file groups:\n{txt}"
-    )
+    assert stages == [(stages[0][0], 3)], txt
+    probe = _probe_line(txt)
+    assert _metric(probe, "index_builds") == 1, txt
+    assert _metric(probe, "index_rows") == 7, txt
+    assert "ShuffleReaderExec" not in txt and "RepartitionExec" not in txt, txt
 
 
-def test_nearest_left_table_travels_in_plan_not_as_scan():
-    """
-    Evidence of the BROADCAST: the left (indexed) table does NOT appear in the plan
-    as a separate DataSourceExec; its data travelled inside the physical-plan
-    payload (Arrow IPC), and the executor rebuilt the index from it locally.
-    The left (broadcast) table is B (parts_b), because the result has a row for each
-    row of the RIGHT table, while pb.nearest(A, B) has one for each interval of A;
-    so only the scan of A (parts_a) is visible in the plan.
-    """
-    txt, _ = _explain("nearest")
-    assert "parts_a" in txt, f"no scan of the right table (A):\n{txt}"
-    assert "parts_b" not in txt, (
-        "The left table appears in the plan as a scan - so it is NOT "
-        f"broadcast in the plan payload:\n{txt}"
-    )
+def test_no_broadcast_symbols_left():
+    """The in-plan broadcast is gone from the sources (its guard, its IPC encoding of the table
+    and the coverage carrier node)."""
+    for path in (BALLISTA_DIR / "src").rglob("*.rs"):
+        text = path.read_text()
+        for symbol in ("check_broadcast_fits", "write_batch_ipc", "DistCoverageExec"):
+            assert symbol not in text, f"{symbol} in {path}"
 
 
 # --------------------------------------------------------------------------
-# coverage: broadcast + our own carrier node
-# --------------------------------------------------------------------------
-
-
-def test_coverage_uses_carrier_node_with_broadcast():
-    """
-    The plan must contain OUR carrier node with a visible number of broadcast
-    rows. `broadcast_rows` in DisplayAs is deliberate: it is both evidence that
-    the left table travelled in the plan payload and material for judging how
-    close we are to the 16 MB gRPC message limit.
-    """
-    txt, _ = _explain("coverage")
-    assert re.search(r"DistCoverageExec: coverage=true, broadcast_rows=\d+", txt), txt
-
-
-def test_coverage_compute_stage_is_parallel():
-    """The coverage node must run on >1 partitions (parallelism from the source)."""
-    txt, stages = _explain("coverage")
-    assert max(p for _, p in stages) >= 2, txt
-    assert re.search(r"file_groups=\{2 groups:", txt), txt
-
-
-def test_coverage_roundrobin_is_absent():
-    """
-    AN ASSERTION DOCUMENTING A FINDING: `CountOverlapsProvider::scan()` in the vendored
-    code inserts RepartitionExec(RoundRobinBatch), and the static planner of Ballista 53
-    removed from the distributed plan every repartition other than a hash one
-    (ballista-scheduler/src/planner.rs). Our DistCoverageProvider therefore deliberately
-    does not insert it, so the local and distributed plans have the same shape and
-    parallelism comes from partitioning the source.
-
-    Ballista 55 with AQE does not remove such repartitions; they do not appear because the
-    sessions have `datafusion.optimizer.enable_round_robin_repartition = false`
-    (`cluster::bio_ballista_config`: `upgrade_for_ballista()` before the Ballista setters;
-    without it standalone got RoundRobinBatch(4) in front of DistCoverageExec).
-    """
-    txt, _ = _explain("coverage")
-    assert "RoundRobinBatch" not in txt, (
-        f"RoundRobinBatch appeared in the distributed plan - check whether "
-        f"Ballista changed its behaviour:\n{txt}"
-    )
-
-
-# --------------------------------------------------------------------------
-# overlap: an assertion DOCUMENTING a finding
+# overlap: one stage, an index built once, an equally split probe, no shuffle
 # --------------------------------------------------------------------------
 
 
 def test_overlap_crosses_serialization_boundary():
     """
-    Overlap crosses the serialization boundary: IntervalJoinExec with the COITrees
-    algorithm runs in a stage on the executor side, which writes the stage result
-    (ShuffleWriterExec); that is, LogicalExtensionCodec and PhysicalExtensionCodec
-    actually worked.
-
-    Ballista 53 split this plan in standalone mode into two stages (a separate stage that
-    merges the sorted result, read by ShuffleReaderExec); Ballista 55 with AQE sorts the
-    single partition within the same stage, so there is one stage. The CSV data has one
-    partition each, so the left side already satisfies the `SinglePartition` of CollectLeft
-    mode and gets no separate stage (cf. `test_overlap_indexes_the_whole_left_side_in_every_task`).
-
-    The join mode is CollectLeft, decided at planning time
-    (`dist_provider::collect_left_at_planning`), rather than Auto that is only resolved in the codec.
+    Overlap runs on the executors: the indexed probe (`IndexedProbeExec`, src/indexed_probe.rs)
+    sits in a stage that the executors run and that writes the stage result
+    (ShuffleWriterExec); that is, the logical and physical codecs worked. The join itself is
+    built inside the node from a template carried in the plan, with the prebuilt build side
+    (vendor/PATCH.md, L2), so `IntervalJoinExec` does not appear as a plan node.
     """
     txt, stages = _explain("overlap")
-    assert len(stages) >= 1, txt
+    assert len(stages) == 1, txt
     stages_text = txt[txt.index("SuccessfulStage"):]
     assert "ShuffleWriterExec" in stages_text, txt
-    assert "IntervalJoinExec: mode=CollectLeft" in stages_text, txt
-    assert "alg=Coitrees" in stages_text, f"COITrees are not used on the executor side:\n{txt}"
+    assert "IndexedProbeExec: op=overlap" in stages_text, txt
+    assert "IntervalJoinExec" not in stages_text, txt
 
 
 def test_overlap_has_no_hash_partitioned_parallelism():
-    """
-    AN ASSERTION DOCUMENTING A FINDING, not a wish.
-
-    Unlike merge, overlap does NOT get hash-partitioned parallelism.
-    IntervalJoinExec is created in the vendored code with
-    `mode = PartitionMode::Auto` (`with_config_rt_bio()` removes the `join_selection` rule,
-    which would normally resolve Auto -> Partitioned/CollectLeft); we resolve it
-    at planning time to CollectLeft (`dist_provider::collect_left_at_planning`, Ballista 55).
-    `required_input_distribution()` then returns `SinglePartition` for the left side
-    and `UnspecifiedDistribution` for the right; a hash repartition is never requested.
-    The parallelism of overlap comes from the partitions of the right side, and each task indexes
-    the whole left side (on CSV both sides have one partition each, hence one partition in the stage).
-
-    When this test starts failing, it means the limitation has been lifted
-    (e.g. by a custom optimizer rule forcing Partitioned); then update this test
-    and the description in TECHNICAL.md instead of "fixing" the code.
-    """
+    """Overlap never repartitions by hash: its parallelism is the P parts of the probe input
+    (row_range.rs); the CSV test data is one file, so one part."""
     txt, stages = _explain("overlap")
-    has_hash = bool(re.search(r"partitioning=Hash\(", txt))
-    max_parts = max(p for _, p in stages)
-    assert not has_hash and max_parts == 1, (
-        "Overlap gained hash-partitioned parallelism - a CHANGE for the better "
-        "compared with the documented state. Update this test and TECHNICAL.md.\n"
-        f"{txt}"
-    )
+    assert not re.search(r"partitioning=Hash\(", txt), txt
+    assert "RepartitionExec" not in txt, txt
 
 
 def _metric(block: str, name: str) -> int:
@@ -329,45 +215,117 @@ def _metric(block: str, name: str) -> int:
     return int(found[0])
 
 
-def test_overlap_indexes_the_whole_left_side_in_every_task(parquet_dirs, tmp_path):
-    """
-    Overlap on an input with several partitions (Parquet test dataset, Ballista 55): each join
-    task indexes the WHOLE left side.
-
-    The 55 scheduler narrows the plan's leaves to the task's partitions (`restrict_plan_to_partitions`),
-    except for inputs that have to be coalesced. The CollectLeft mode, decided at
-    planning time, requires `SinglePartition` for the left side: the left side is a separate stage
-    (scan -> shuffle), and the join reads all of it through `CoalescePartitionsExec` <-
-    `ShuffleReaderExec`. The evidence is in the metrics: `build_input_rows` (summed over tasks)
-    = number of join tasks x number of left-side rows. With the Auto mode that is only resolved
-    in the codec, the sum equalled the number of left-side rows (each task had only its own
-    slice), and overlap lost pairs.
-    """
-    left, right = parquet_dirs
-    target = tmp_path / "overlap_explain.txt"
-    r = _run_client(
-        ["--op", "overlap", "--left", str(left), "--right", str(right),
-         "--explain-analyze", str(target)],
-        timeout=180,
+def _client_explain(args: list[str], target: Path, **env: str) -> tuple[str, list[tuple[int, int]]]:
+    """EXPLAIN ANALYZE of a bench_client scenario in result mode A (count) with extra environment."""
+    if not CLIENT_BINARY.exists():
+        pytest.fail("missing binary bench_client - build it: CARGO_BUILD_JOBS=1 cargo build --bins")
+    r = subprocess.run(
+        [str(CLIENT_BINARY), *args, "--result-mode", "count", "--explain-analyze", str(target)],
+        cwd=BALLISTA_DIR, capture_output=True, text=True, timeout=180,
+        env={**os.environ, "BIO_INDEX_DIR": str(target.parent / "index"), **env},
     )
     assert r.returncode == 0, r.stderr[-3000:]
     txt = target.read_text()
-    stages = [(int(a), int(b)) for a, b in STAGE_RE.findall(txt)]
-    assert len(stages) == 2, f"expected the left-side stage and the join stage:\n{txt}"
-    (left_stage, _), (_, join_tasks) = stages
-    left_block, join_block = txt.split("=========SuccessfulStage")[1:]
-    assert "IntervalJoinExec" not in left_block, txt
-    assert join_tasks >= 2, f"the join stage is not parallel:\n{txt}"
+    return txt, [(int(a), int(b)) for a, b in STAGE_RE.findall(txt)]
 
-    join_lines = [line.strip() for line in join_block.splitlines()]
-    at = next(i for i, line in enumerate(join_lines) if line.startswith("IntervalJoinExec"))
-    assert join_lines[at].startswith("IntervalJoinExec: mode=CollectLeft"), txt
-    assert join_lines[at + 1].startswith("CoalescePartitionsExec"), txt
-    assert join_lines[at + 2].startswith(f"ShuffleReaderExec: upstream_stage: {left_stage},"), txt
 
-    left_rows = _metric(left_block.splitlines()[1], "output_rows")
-    assert left_rows > 0, txt
-    assert _metric(join_lines[at], "build_input_rows") == join_tasks * left_rows, txt
+def _probe_line(txt: str) -> str:
+    lines = [line.strip() for line in txt.splitlines() if line.strip().startswith("IndexedProbeExec")]
+    assert len(lines) == 1, txt
+    return lines[0]
+
+
+def test_overlap_single_stage_one_build(parquet_dirs, tmp_path):
+    """
+    Index mode shared, P = 3: overlap is ONE stage of 3 tasks (probe scan -> indexed probe ->
+    result sink); the index is built by exactly one task (`index_builds` summed over the tasks)
+    from the smaller input (B: 7 rows, A: 12), and the probe input is not shuffled.
+    """
+    left, right = parquet_dirs
+    txt, stages = _client_explain(
+        ["--op", "overlap", "--left", str(left), "--right", str(right)],
+        tmp_path / "overlap_explain.txt",
+        BIO_TARGET_PARTITIONS="3", BIO_INDEX_MODE="shared",
+    )
+    assert stages == [(stages[0][0], 3)], txt
+    probe = _probe_line(txt)
+    assert _metric(probe, "index_builds") == 1, txt
+    assert _metric(probe, "index_rows") == 7, txt
+    assert "ResultSinkExec: op=overlap, mode=count" in txt, txt
+
+
+def test_overlap_tie_indexes_df2(tmp_path):
+    """Equal row counts (12 and 12, in 3 and 2 files): `BIO_OVERLAP_INDEX_SIDE=smaller` indexes
+    df2, as polars-bio does - df1 is indexed only when it has fewer rows."""
+    from tests.parquet_fixture import FIXTURE_A, write_parts
+
+    left = write_parts(FIXTURE_A, tmp_path / "a", n_files=3)
+    right = write_parts(FIXTURE_A, tmp_path / "b", n_files=2)
+    txt, stages = _client_explain(
+        ["--op", "overlap", "--left", str(left), "--right", str(right)],
+        tmp_path / "overlap_explain.txt",
+        BIO_TARGET_PARTITIONS="2", BIO_INDEX_MODE="shared", BIO_OVERLAP_INDEX_SIDE="smaller",
+    )
+    probe = _probe_line(txt)
+    assert "op=overlap, indexed=df2" in probe, txt
+    assert _metric(probe, "index_rows") == len(FIXTURE_A), txt
+
+
+def test_no_shuffle_of_input_data(parquet_dirs, tmp_path):
+    """The only exchange of overlap is the result: the single stage reads the probe input
+    from files (no ShuffleReaderExec) and writes only the sink's rows (no hash or round-robin
+    repartitioning of the input)."""
+    left, right = parquet_dirs
+    txt, stages = _client_explain(
+        ["--op", "overlap", "--left", str(left), "--right", str(right)],
+        tmp_path / "overlap_explain.txt",
+        BIO_TARGET_PARTITIONS="3",
+    )
+    assert len(stages) == 1, txt
+    assert "ShuffleReaderExec" not in txt and "RepartitionExec" not in txt, txt
+    writers = re.findall(r"ShuffleWriterExec: partitioning: (\w+)", txt)
+    assert writers == ["UnknownPartitioning"], txt
+    order = [line.strip().split(":")[0] for line in txt.splitlines() if line.strip()[:1].isalpha()]
+    assert order[-4:] == ["ShuffleWriterExec", "ResultSinkExec", "IndexedProbeExec", "DataSourceExec"], order
+
+
+@pytest.mark.skipif(len(os.sched_getaffinity(0)) < 2, reason="needs 2 free CPUs for 2 executors")
+def test_overlap_shared_builds_once_across_executors(parquet_dirs, tmp_path):
+    """Index mode shared on a cluster of 2 executor processes: one task builds the index under
+    the lock file, the other process maps the file it wrote: 1 build, 1 load."""
+    from tests.test_ballista_multiprocess import _start_cluster
+
+    cluster = _start_cluster(tmp_path, [("executor_1", []), ("executor_2", [])])
+    try:
+        left, right = parquet_dirs
+        txt, _ = _client_explain(
+            ["--op", "overlap", "--left", str(left), "--right", str(right)],
+            tmp_path / "overlap_explain.txt",
+            BIO_TARGET_PARTITIONS="4", BIO_INDEX_MODE="shared", BALLISTA_SCHEDULER_URL=cluster.url,
+        )
+    finally:
+        cluster.stop()
+    probe = _probe_line(txt)
+    assert (_metric(probe, "index_builds"), _metric(probe, "index_loads")) == (1, 1), txt
+
+
+@pytest.mark.skipif(len(os.sched_getaffinity(0)) < 2, reason="needs 2 free CPUs for 2 executors")
+def test_overlap_local_builds_per_executor(parquet_dirs, tmp_path):
+    """Index mode local on a cluster of 2 executor processes: every executor builds the index
+    itself, once (its tasks share it): 2 builds in total."""
+    from tests.test_ballista_multiprocess import _start_cluster
+
+    cluster = _start_cluster(tmp_path, [("executor_1", []), ("executor_2", [])])
+    try:
+        left, right = parquet_dirs
+        txt, _ = _client_explain(
+            ["--op", "overlap", "--left", str(left), "--right", str(right)],
+            tmp_path / "overlap_explain.txt",
+            BIO_TARGET_PARTITIONS="4", BIO_INDEX_MODE="local", BALLISTA_SCHEDULER_URL=cluster.url,
+        )
+    finally:
+        cluster.stop()
+    assert _metric(_probe_line(txt), "index_builds") == 2, txt
 
 
 # --------------------------------------------------------------------------
@@ -424,3 +382,45 @@ def test_scheduling_settings_are_explicit():
     shared = _declared("ballista.scheduler.share_file_statistics_cache")
     assert shared == "false", shared
     assert info["share_file_statistics_cache"] is False
+
+
+def test_shuffle_codec_is_none():
+    """The shuffle writer does not compress (the only exchanges left are the result rows and the
+    partial merge results); the value from the cluster configuration is the one in TECHNICAL.md."""
+    declared = _declared("ballista.shuffle.compression.codec")
+    assert declared == "none", declared
+    assert _version_info()["shuffle_compression_codec"] == declared
+
+
+def test_aqe_partition_coalescing_is_off():
+    declared = _declared("ballista.planner.coalesce.enabled")
+    assert declared == "false", declared
+    assert _version_info()["coalesce_enabled"] is False
+
+
+def test_technical_doc_lists_copy_audit():
+    """TECHNICAL.md has the copy audit table, and every execution node of src/ is in it."""
+    text = TECHNICAL_DOC.read_text()
+    assert "## Copy audit" in text, "no copy audit section"
+    audit = text[text.index("## Copy audit"):]
+    audit = audit[: audit.find("\n## ", 4)] if "\n## " in audit[4:] else audit
+    assert "| hop |" in audit.lower() or "| Hop |" in audit, audit[:500]
+    nodes = set()
+    for path in (BALLISTA_DIR / "src").rglob("*.rs"):
+        nodes.update(re.findall(r"impl ExecutionPlan for (\w+)", path.read_text()))
+    assert nodes, "no execution nodes found"
+    missing = sorted(n for n in nodes if f"`{n}`" not in audit)
+    assert not missing, f"nodes missing from the copy audit: {missing}"
+
+
+def test_coitrees_variant_matches_polars_bio_wheel():
+    """The binaries report the COITree variant they were built with (`coitrees::VARIANT`): on
+    x86_64 it must be `avx`, the variant of the polars-bio wheel (built for `target-cpu=skylake`).
+    A `RUSTFLAGS` in the build environment overrides `.cargo/config.toml` and gives `basic`."""
+    import platform
+
+    variant = _version_info()["coitrees_variant"]
+    if platform.machine() == "x86_64":
+        assert variant == "avx", variant
+    else:
+        assert variant in ("neon", "basic"), variant

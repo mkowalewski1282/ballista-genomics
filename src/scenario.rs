@@ -43,11 +43,9 @@ impl Scenario {
         }
     }
 
+    /// The query in the normalized schema (result mode `full`).
     pub fn sql(&self) -> String {
         let [c, s, e] = &self.cols;
-        let cols = format!("{}, {}, {}", lit(c), lit(s), lit(e));
-        let left = lit(&self.left);
-        let right = lit(self.right.as_deref().unwrap_or_default());
         let side = |prefix: &str, n: u8| {
             [
                 col(&format!("{prefix}_{c}"), &format!("chrom_{n}")),
@@ -57,14 +55,40 @@ impl Scenario {
             .join(", ")
         };
         let own = [col(c, "chrom"), col(s, "start"), col(e, "end")].join(", ");
-        match self.op {
-            DistOp::Overlap => format!(
-                "SELECT {}, {} FROM dist_overlap('df1', {left}, 'df2', {right}, {cols}, 'strict')",
-                side("left", 1),
-                side("right", 2)
+        let select = match self.op {
+            DistOp::Overlap => format!("{}, {}", side("left", 1), side("right", 2)),
+            // See `table_function`: the _1 columns come from right_*, _2 from left_*.
+            DistOp::Nearest => format!(
+                "{}, {}, {}",
+                side("right", 1),
+                side("left", 2),
+                col("distance", "distance")
             ),
+            DistOp::Coverage => format!("{own}, {}", col("coverage", "coverage")),
+            DistOp::Merge => format!("{own}, {}", col("n_intervals", "n_intervals")),
+            DistOp::Subtract => own,
+        };
+        format!("SELECT {select} FROM {}", self.table_function())
+    }
+
+    /// The query in result mode A (`count`, `checksum`): the sink's rows, one per partition of
+    /// the last stage (`result_sink.rs`); the same normalized schema is applied by the sink.
+    pub fn result_mode_sql(&self) -> String {
+        format!("SELECT {}, {} FROM {}", ident("rows"), ident("checksum"), self.table_function())
+    }
+
+    /// The `dist_*` table function call of the scenario.
+    fn table_function(&self) -> String {
+        let [c, s, e] = &self.cols;
+        let cols = format!("{}, {}, {}", lit(c), lit(s), lit(e));
+        let left = lit(&self.left);
+        let right = lit(self.right.as_deref().unwrap_or_default());
+        match self.op {
+            DistOp::Overlap => {
+                format!("dist_overlap('df1', {left}, 'df2', {right}, {cols}, 'strict')")
+            }
             // The provider's convention, as in coverage: the left table is indexed (and
-            // broadcast), and the result has ONE row per row of the RIGHT table, with the
+            // indexed once), and the result has ONE row per row of the RIGHT table, with the
             // nearest neighbour from the left. pb.nearest(left, right) gives a row per
             // row of the left one - so the sides are swapped: 'df1' (our left) goes in
             // as the right (queried) side, and the _1 columns come from right_*, _2 from left_*.
@@ -72,25 +96,18 @@ impl Scenario {
             // NearestExec computes in the 1-based convention - since v0.22.2 the distance comes
             // out 1 smaller than in polars-bio.
             DistOp::Nearest => format!(
-                "SELECT {}, {}, {} FROM dist_nearest('df2', {right}, 'df1', {left}, 1, true, true, {cols}, 'strict')",
-                side("right", 1),
-                side("left", 2),
-                col("distance", "distance")
+                "dist_nearest('df2', {right}, 'df1', {left}, 1, true, true, {cols}, 'strict')"
             ),
             // The reversed convention from the SQL in runner.rs: 'reads' = right, 'targets' = left,
             // so the result is the rows of the left table with their coverage by the right
             // one - like pb.coverage(left, right).
-            DistOp::Coverage => format!(
-                "SELECT {own}, {} FROM dist_coverage('df2', {right}, 'df1', {left}, {cols}, 'strict')",
-                col("coverage", "coverage")
-            ),
-            DistOp::Merge => format!(
-                "SELECT {own}, {} FROM dist_merge('df1', {left}, {cols}, 0, 'strict')",
-                col("n_intervals", "n_intervals")
-            ),
-            DistOp::Subtract => format!(
-                "SELECT {own} FROM dist_subtract('df1', {left}, 'df2', {right}, {cols}, 'strict')"
-            ),
+            DistOp::Coverage => {
+                format!("dist_coverage('df2', {right}, 'df1', {left}, {cols}, 'strict')")
+            }
+            DistOp::Merge => format!("dist_merge('df1', {left}, {cols}, 0, 'strict')"),
+            DistOp::Subtract => {
+                format!("dist_subtract('df1', {left}, 'df2', {right}, {cols}, 'strict')")
+            }
         }
     }
 }

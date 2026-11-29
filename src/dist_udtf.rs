@@ -11,17 +11,38 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::Expr;
 use datafusion::scalar::ScalarValue;
 
-use crate::dist_payload::{Cols, DistOp, DistPayload, TableRef};
+use crate::dist_options::{fresh_query_id, DistOptions};
+use crate::index_registry::query_dir;
+use crate::dist_payload::{Cols, DistOp, DistPayload, DistQuery, TableRef};
 use crate::dist_provider::DistBioProvider;
+
+/// Index directories of the queries this process issued (index mode shared).
+static ISSUED_INDEX_DIRS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Removes the index directories of the queries this client issued - called when its queries
+/// have finished, so index files do not outlive their queries. The executors never remove index
+/// files (`index_registry.rs`): another process may still be building or reading them.
+pub fn remove_issued_index_dirs() {
+    for dir in ISSUED_INDEX_DIRS.lock().unwrap().drain(..) {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("warning: removing the index directory {}: {e}", dir.display()),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct DistTableFunction {
     op: DistOp,
+    options: DistOptions,
 }
 
 impl DistTableFunction {
-    pub fn new(op: DistOp) -> Self {
-        Self { op }
+    /// `options` are the client's query options; every call (every query) gets a fresh
+    /// `query_id` on top of them.
+    pub fn new(op: DistOp, options: DistOptions) -> Self {
+        Self { op, options }
     }
 }
 
@@ -86,7 +107,16 @@ fn parse_merge(args: &[Expr]) -> Result<DistPayload> {
             expect_string_literal(args, 3, "dist_merge")?,
             expect_string_literal(args, 4, "dist_merge")?,
         ),
-        min_dist: expect_i64_literal(args, 5, "dist_merge")?,
+        min_dist: {
+            // Two-phase merge (two_phase_merge.rs) equals a single pass only for min_dist >= 0.
+            let min_dist = expect_i64_literal(args, 5, "dist_merge")?;
+            if min_dist < 0 {
+                return Err(DataFusionError::Plan(format!(
+                    "dist_merge(): min_dist must be >= 0, got {min_dist}"
+                )));
+            }
+            min_dist
+        },
         strict: expect_filter_mode(args, 6, "dist_merge")?,
     })
 }
@@ -230,10 +260,18 @@ impl TableFunctionImpl for DistTableFunction {
             DistOp::Coverage => parse_coverage(args)?,
         };
 
+        let query = DistQuery {
+            payload,
+            options: self.options.clone().with_query_id(fresh_query_id()),
+        };
+        ISSUED_INDEX_DIRS
+            .lock()
+            .unwrap()
+            .push(query_dir(&query.options.index_dir, query.options.query_id));
         // TableFunctionImpl::call is synchronous, while building the provider requires
         // async - the same pattern the vendored crate itself uses (table_function.rs).
         let provider = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(DistBioProvider::build(payload))
+            tokio::runtime::Handle::current().block_on(DistBioProvider::build(query))
         })?;
 
         Ok(Arc::new(provider))
@@ -263,6 +301,14 @@ mod tests {
     fn strict_and_weak_are_parsed() {
         assert!(matches!(parse_merge(&merge_args(Some("strict"))).unwrap(), DistPayload::Merge { strict: true, .. }));
         assert!(matches!(parse_merge(&merge_args(Some("weak"))).unwrap(), DistPayload::Merge { strict: false, .. }));
+    }
+
+    #[test]
+    fn negative_min_dist_rejected() {
+        let mut args = merge_args(Some("strict"));
+        args[5] = lit(-1i64);
+        let err = parse_merge(&args).unwrap_err().to_string();
+        assert!(err.contains("min_dist"), "{err}");
     }
 
     #[test]

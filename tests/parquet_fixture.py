@@ -45,8 +45,18 @@ FIXTURE_B = [
 ]
 
 
-def write_parts(rows: list[tuple[str, int, int]], directory: Path, n_files: int = 2) -> Path:
-    """Writes the intervals to `n_files` part-*.parquet files (rows alternate between files)."""
+def write_parts(
+    rows: list[tuple[str, int, int]],
+    directory: Path,
+    n_files: int = 2,
+    row_group_size: int | None = None,
+    write_page_index: bool = False,
+) -> Path:
+    """Writes the intervals to `n_files` part-*.parquet files (rows alternate between files).
+
+    `row_group_size` limits the rows per row group (default: one row group per file, as in
+    databio-8p); `write_page_index=True` adds the page index (offset and column index), which
+    pyarrow does not write by default (databio-8p files have it)."""
     directory.mkdir(parents=True)
     for i in range(n_files):
         chunk = rows[i::n_files]
@@ -55,5 +65,10 @@ def write_parts(rows: list[tuple[str, int, int]], directory: Path, n_files: int 
             "pos_start": pa.array([r[1] for r in chunk], pa.int32()),
             "pos_end": pa.array([r[2] for r in chunk], pa.int32()),
         })
-        pq.write_table(table, directory / f"part-{i:05d}.parquet")
+        pq.write_table(
+            table,
+            directory / f"part-{i:05d}.parquet",
+            row_group_size=row_group_size,
+            write_page_index=write_page_index,
+        )
     return directory

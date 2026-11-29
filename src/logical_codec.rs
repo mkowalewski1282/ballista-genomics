@@ -19,7 +19,7 @@ use datafusion::prelude::SessionConfig;
 use datafusion::common::TableReference;
 use datafusion_proto::logical_plan::LogicalExtensionCodec;
 
-use crate::dist_payload::DistPayload;
+use crate::dist_payload::DistQuery;
 use crate::dist_provider::DistBioProvider;
 
 #[derive(Debug)]
@@ -55,14 +55,14 @@ impl LogicalExtensionCodec for BioDistLogicalCodec {
         schema: SchemaRef,
         ctx: &TaskContext,
     ) -> Result<Arc<dyn TableProvider>> {
-        match DistPayload::decode(buf) {
-            Some(payload) => {
+        match DistQuery::decode(buf) {
+            Some(query) => {
                 // `try_decode_table_provider` is synchronous, while building the provider
                 // requires async (CSV registration, schema lookup). The same pattern
                 // (block_in_place + block_on) is already used inside
                 // datafusion-bio-function-ranges itself (table_function.rs).
                 let provider = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(DistBioProvider::build(payload))
+                    tokio::runtime::Handle::current().block_on(DistBioProvider::build(query))
                 })?;
                 Ok(Arc::new(provider))
             }
@@ -78,7 +78,7 @@ impl LogicalExtensionCodec for BioDistLogicalCodec {
     ) -> Result<()> {
         match node.downcast_ref::<DistBioProvider>() {
             Some(p) => {
-                buf.extend_from_slice(&p.payload().encode());
+                buf.extend_from_slice(&p.query().encode());
                 Ok(())
             }
             None => self.inner.try_encode_table_provider(table_ref, node, buf),

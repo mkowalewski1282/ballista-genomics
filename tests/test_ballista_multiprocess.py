@@ -277,13 +277,12 @@ INTERVALS_B = [
 #: In Ballista 55 only with one partition per task
 #: (`ballista.scheduler.max_partitions_per_task` = 1, `cluster.rs`); with the default
 #: 0 both files went as one task to one executor (nearest, coverage).
-#: `overlap` reads single files (data/intervals_*.csv) and has no hash
-#: parallelism (a known limitation: every join task indexes the whole build side, see
-#: TECHNICAL.md); for it we require >= 1
-#: executor, and the actual distribution is checked by test_ballista_distribution_evidence.py
-#: of the Ballista repository.
+#: `overlap` reads single files (data/intervals_*.csv): its probe input is one CSV file, so one
+#: part and one task; for it we require >= 1 executor, and the actual distribution is checked
+#: by test_ballista_distribution_evidence.py on Parquet data.
 MULTI_TASK_OPS = {"merge", "subtract", "nearest", "coverage"}
-#: Operations with a hash shuffle by chromosome: the plan must have >= 2 stages.
+#: Operations whose dist_ops plan has >= 2 stages: merge (two phases) and subtract (the indexed
+#: probe, then the sorted merge of its ORDER BY).
 SHUFFLE_OPS = {"merge", "subtract"}
 
 
@@ -446,7 +445,7 @@ def test_operation_runs_distributed_across_processes(cluster, op, tmp_path):
         )
     if op in SHUFFLE_OPS:
         stages = set().union(*(st for jobs in new_jobs.values() for st in jobs.values()))
-        assert len(stages) >= 2, f"{op}: expected ≥ 2 stages (shuffle), got {stages}"
+        assert len(stages) >= 2, f"{op}: expected ≥ 2 stages, got {stages}"
 
     _write_evidence(op, pids, new_jobs)
 

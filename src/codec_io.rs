@@ -35,6 +35,18 @@ pub fn read_i64(buf: &[u8], pos: &mut usize) -> Result<i64> {
     Ok(i64::from_le_bytes(bytes.try_into().unwrap()))
 }
 
+pub fn write_u64(buf: &mut Vec<u8>, v: u64) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+pub fn read_u64(buf: &[u8], pos: &mut usize) -> Result<u64> {
+    let bytes = buf
+        .get(*pos..*pos + 8)
+        .ok_or_else(|| DataFusionError::Internal("codec_io: truncated buffer (u64)".into()))?;
+    *pos += 8;
+    Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
+}
+
 pub fn write_bool(buf: &mut Vec<u8>, v: bool) {
     buf.push(v as u8);
 }
@@ -135,60 +147,4 @@ pub fn read_schema(buf: &[u8], pos: &mut usize) -> Result<SchemaRef> {
     let schema = Schema::try_from(&proto)
         .map_err(|e| DataFusionError::Internal(format!("codec_io: proto -> schema: {e}")))?;
     Ok(Arc::new(schema))
-}
-
-// --- RecordBatch through Arrow IPC -----------------------------------------
-//
-// Used by the operations with the BROADCAST pattern (nearest, coverage): the left,
-// indexed table travels in full in the physical-plan payload of every
-// task (Ballista 55 encodes the plan separately for each task), and the executor
-// rebuilds the index from it locally.
-//
-// SCALABILITY LIMIT: the plan payload goes through gRPC, and Ballista's default
-// message size limit is 16 MiB (`ballista.client.grpc_max_message_size`,
-// ballista-core/src/config.rs; the scheduler's and executor's gRPC servers likewise).
-// Exceeding this limit in push mode does not end the query with an error: Ballista
-// (53 and 55) treats the executor as lost and retries, so the query hangs. This is the
-// real limitation of this approach and should be reported as such, not
-// worked around.
-// The limit is raised by `BALLISTA_GRPC_MAX_MESSAGE_BYTES` (512 MiB), and exceeding it is
-// detected during planning by `broadcast.rs`.
-
-use datafusion::arrow::compute::concat_batches;
-use datafusion::arrow::error::ArrowError;
-use datafusion::arrow::ipc::reader::StreamReader;
-use datafusion::arrow::ipc::writer::StreamWriter;
-use datafusion::arrow::record_batch::RecordBatch;
-
-fn arrow_err(e: ArrowError) -> DataFusionError {
-    DataFusionError::ArrowError(Box::new(e), None)
-}
-
-/// `StreamWriter` writes the message with the SCHEMA at construction, so even an
-/// empty batch (0 rows) round-trips with the correct schema.
-pub fn write_batch_ipc(buf: &mut Vec<u8>, batch: &RecordBatch) -> Result<()> {
-    let mut w = StreamWriter::try_new(Vec::<u8>::new(), batch.schema_ref()).map_err(arrow_err)?;
-    w.write(batch).map_err(arrow_err)?;
-    w.finish().map_err(arrow_err)?;
-    let bytes = w.into_inner().map_err(arrow_err)?;
-    write_bytes(buf, &bytes);
-    Ok(())
-}
-
-/// The size of a batch encoded as in the plan payload (`write_batch_ipc`), in bytes.
-pub fn ipc_len(batch: &RecordBatch) -> Result<usize> {
-    let mut buf = Vec::new();
-    write_batch_ipc(&mut buf, batch)?;
-    Ok(buf.len())
-}
-
-pub fn read_batch_ipc(buf: &[u8], pos: &mut usize) -> Result<RecordBatch> {
-    let bytes = read_bytes(buf, pos)?;
-    let reader = StreamReader::try_new(std::io::Cursor::new(bytes.to_vec()), None)
-        .map_err(arrow_err)?;
-    let schema = reader.schema();
-    let batches = reader
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(arrow_err)?;
-    concat_batches(&schema, &batches).map_err(arrow_err)
 }

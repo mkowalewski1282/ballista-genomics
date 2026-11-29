@@ -13,6 +13,7 @@
 //! operations.
 
 use crate::codec_io::*;
+use crate::dist_options::DistOptions;
 use datafusion::common::Result;
 
 /// The operation tag - encoded as a `u8` right after MAGIC, on both sides of the codec.
@@ -110,12 +111,18 @@ impl Cols {
         (self.0.clone(), self.1.clone(), self.2.clone())
     }
 
+    pub fn as_refs(&self) -> (&str, &str, &str) {
+        (&self.0, &self.1, &self.2)
+    }
+
     pub fn as_vec(&self) -> Vec<String> {
         vec![self.0.clone(), self.1.clone(), self.2.clone()]
     }
 }
 
 pub const DIST_LOGICAL_MAGIC: u32 = 0xD157_0004;
+/// A query: `DistOptions` followed by an encoded `DistPayload`.
+pub const DIST_QUERY_MAGIC: u32 = 0xD157_0005;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DistPayload {
@@ -170,6 +177,17 @@ impl DistPayload {
     }
 
     /// All the tables the receiver must register before building the provider.
+    /// The interval columns. The SQL functions take one triple for both inputs
+    /// (`dist_udtf.rs`), so `lcols` and `rcols` are always equal.
+    pub fn cols(&self) -> &Cols {
+        match self {
+            DistPayload::Overlap { cols, .. } | DistPayload::Merge { cols, .. } => cols,
+            DistPayload::Subtract { lcols, .. }
+            | DistPayload::Nearest { lcols, .. }
+            | DistPayload::Coverage { lcols, .. } => lcols,
+        }
+    }
+
     pub fn tables(&self) -> Vec<&TableRef> {
         match self {
             DistPayload::Overlap { left, right, .. } => vec![left, right],
@@ -307,6 +325,35 @@ impl DistPayload {
     }
 }
 
+/// One query of an operation: what to compute (`payload`) and how (`options`), sent from the
+/// client to the scheduler in the logical plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DistQuery {
+    pub payload: DistPayload,
+    pub options: DistOptions,
+}
+
+impl DistQuery {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        write_magic(&mut buf, DIST_QUERY_MAGIC);
+        self.options.encode(&mut buf);
+        buf.extend_from_slice(&self.payload.encode());
+        buf
+    }
+
+    /// `None` when `buf` is not a query (another codec's node).
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if !has_magic(buf, DIST_QUERY_MAGIC) {
+            return None;
+        }
+        let mut pos = 4usize;
+        let options = DistOptions::decode(buf, &mut pos).ok()?;
+        let payload = DistPayload::decode(buf.get(pos..)?)?;
+        Some(Self { payload, options })
+    }
+}
+
 fn write_table(buf: &mut Vec<u8>, t: &TableRef) {
     write_str(buf, &t.name);
     write_str(buf, &t.path);
@@ -322,4 +369,53 @@ fn read_table(buf: &[u8], pos: &mut usize) -> Result<TableRef> {
 fn read_cols_struct(buf: &[u8], pos: &mut usize) -> Result<Cols> {
     let (a, b, c) = read_cols(buf, pos)?;
     Ok(Cols(a, b, c))
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+    use crate::dist_options::{DistOptions, IndexMode, OverlapSide, ResultMode};
+    use std::path::PathBuf;
+
+    fn payloads() -> Vec<DistPayload> {
+        let (a, b) = (TableRef::new("df1", "/data/a"), TableRef::new("df2", "/data/it's b"));
+        let cols = Cols("contig".into(), "pos_start".into(), "pos_end".into());
+        vec![
+            DistPayload::Overlap { left: a.clone(), right: b.clone(), cols: cols.clone(), strict: true },
+            DistPayload::Merge { table: a.clone(), cols: cols.clone(), min_dist: 7, strict: false },
+            DistPayload::Subtract {
+                left: a.clone(), right: b.clone(), lcols: cols.clone(), rcols: cols.clone(), strict: true,
+            },
+            DistPayload::Nearest {
+                left: b.clone(), right: a.clone(), lcols: cols.clone(), rcols: cols.clone(),
+                strict: true, k: 1, include_overlaps: true, compute_distance: true,
+            },
+            DistPayload::Coverage {
+                left: b, right: a, lcols: cols.clone(), rcols: cols, strict: true, coverage: true,
+            },
+        ]
+    }
+
+    #[test]
+    fn query_encode_decode_round_trip() {
+        let modes = [ResultMode::Full, ResultMode::Count, ResultMode::Checksum];
+        let index = [(IndexMode::Shared, OverlapSide::Smaller), (IndexMode::Local, OverlapSide::Right)];
+        for payload in payloads() {
+            for (mode, (index_mode, overlap_side)) in modes.iter().zip(index.iter().cycle()) {
+                let query = DistQuery {
+                    payload: payload.clone(),
+                    options: DistOptions {
+                        query_id: u128::MAX - 12_345,
+                        result_mode: *mode,
+                        index_mode: *index_mode,
+                        overlap_side: *overlap_side,
+                        index_dir: PathBuf::from("/tmp/bio index"),
+                    },
+                };
+                assert_eq!(DistQuery::decode(&query.encode()), Some(query.clone()));
+            }
+            // A bare payload (the previous format) is not a query.
+            assert_eq!(DistQuery::decode(&payload.encode()), None);
+        }
+    }
 }
