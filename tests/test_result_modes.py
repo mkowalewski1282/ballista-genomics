@@ -75,3 +75,25 @@ def test_bad_result_mode_or_index_options_are_usage_errors(extra_args, env, mess
     assert r.returncode == 2, f"exit code {r.returncode}, stderr: {r.stderr}"
     assert message in r.stderr
     assert r.stdout == ""
+
+
+STREAM_TO = ["--stream-to", "grpc://127.0.0.1:1"]
+
+
+@pytest.mark.parametrize(
+    "extra_args, message",
+    [
+        (["--result-mode", "stream-count", *STREAM_TO], "--stream-token"),
+        (["--result-mode", "stream-count", "--stream-token", "ff"], "--stream-to"),
+        (["--result-mode", "count", *STREAM_TO, "--stream-token", "ff"], "--stream-to"),
+        (["--result-mode", "stream-count", *STREAM_TO, "--stream-token", "zz"], "--stream-token"),
+        (["--result-mode", "stream-count", "--stream-to", "http://127.0.0.1:1", "--stream-token", "ff"], "grpc://"),
+        (["--result-mode", "stream-checksum", "--output", "x.parquet"], "cannot be combined with --output"),
+        (["--result-mode", "stream"], "unknown result mode: stream"),
+    ],
+)
+def test_stream_cli_usage_errors(extra_args, message, parquet_dirs):
+    r = run_client([*scenario_args("overlap", parquet_dirs), *extra_args], env=env_with())
+    assert r.returncode == 2, f"exit code {r.returncode}, stderr: {r.stderr}"
+    assert message in r.stderr
+    assert r.stdout == ""

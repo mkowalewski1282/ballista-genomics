@@ -34,7 +34,7 @@ use datafusion_bio_function_ranges::{
 };
 
 use crate::bio_phys_codec::recompute_with_children;
-use crate::dist_options::OverlapSide;
+use crate::dist_options::{OverlapSide, ResultMode};
 use crate::indexed_probe::{IndexedProbeExec, ProbeOp};
 use crate::row_range::{row_range_scan, table_rows};
 use crate::two_phase_merge::two_phase_merge;
@@ -443,9 +443,9 @@ async fn overlap_template(
 
 #[async_trait]
 impl TableProvider for DistBioProvider {
-    /// In result mode A the table is the sink's rows `{rows, checksum}`.
+    /// In result mode A and in mode `stream` the table is the sink's rows `{rows, checksum}`.
     fn schema(&self) -> SchemaRef {
-        if self.query.options.result_mode.is_mode_a() {
+        if self.query.options.result_mode.returns_summary() {
             result_mode_schema()
         } else {
             self.inner.schema()
@@ -494,8 +494,13 @@ impl TableProvider for DistBioProvider {
                 self.scan_indexed(state, op, right, rcols, left, lcols, true).await?
             }
         };
-        if !mode.is_mode_a() {
+        if mode == ResultMode::Full {
             return project_columns(plan, projection);
+        }
+        if mode == ResultMode::Stream {
+            return Err(DataFusionError::NotImplemented(
+                "result mode stream: the stream sink is not available yet".into(),
+            ));
         }
         let payload = &self.query.payload;
         let columns = normalized_columns(payload.op(), payload.cols());
