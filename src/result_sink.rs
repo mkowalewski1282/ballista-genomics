@@ -79,32 +79,49 @@ pub fn result_mode_schema() -> SchemaRef {
     }))
 }
 
-/// Renames the key columns of a batch to the normalized schema, without copying data.
+/// Selects and renames columns of a batch: a new schema over the same arrays, no data copied.
 #[derive(Debug, Clone)]
-struct KeyColumns {
+pub(crate) struct RenamedColumns {
     schema: SchemaRef,
     indices: Vec<usize>,
 }
 
-impl KeyColumns {
-    fn try_new(op: DistOp, input: &Schema, columns: &NormalizedColumns) -> Result<Self> {
+impl RenamedColumns {
+    /// `pairs`: (column of `input`, its new name), in the order of the output.
+    pub(crate) fn try_new<'a>(
+        input: &Schema,
+        pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self> {
         let mut fields = Vec::new();
         let mut indices = Vec::new();
-        for key in key_columns(op) {
-            let (source, _) = columns.0.iter().find(|(_, target)| target == key).ok_or_else(|| {
-                DataFusionError::Plan(format!("result sink {}: no column maps to {key}", op.as_str()))
-            })?;
+        for (source, target) in pairs {
             let index = input.index_of(source)?;
-            fields.push(input.field(index).clone().with_name(*key));
+            fields.push(input.field(index).clone().with_name(target));
             indices.push(index);
         }
         Ok(Self { schema: Arc::new(Schema::new(fields)), indices })
     }
 
-    fn apply(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+    pub(crate) fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    pub(crate) fn apply(&self, batch: &RecordBatch) -> Result<RecordBatch> {
         let columns = self.indices.iter().map(|&i| Arc::clone(batch.column(i))).collect();
         Ok(RecordBatch::try_new(Arc::clone(&self.schema), columns)?)
     }
+}
+
+/// The key columns of the checksum, renamed to the normalized schema.
+fn key_columns_of(op: DistOp, input: &Schema, columns: &NormalizedColumns) -> Result<RenamedColumns> {
+    let mut pairs = Vec::new();
+    for key in key_columns(op) {
+        let (source, _) = columns.0.iter().find(|(_, target)| target == key).ok_or_else(|| {
+            DataFusionError::Plan(format!("result sink {}: no column maps to {key}", op.as_str()))
+        })?;
+        pairs.push((source.as_str(), *key));
+    }
+    RenamedColumns::try_new(input, pairs)
 }
 
 /// See the module documentation.
@@ -113,7 +130,7 @@ pub struct ResultSinkExec {
     op: DistOp,
     mode: ResultMode,
     columns: NormalizedColumns,
-    keys: KeyColumns,
+    keys: RenamedColumns,
     metrics: ExecutionPlanMetricsSet,
     cache: Arc<PlanProperties>,
 }
@@ -130,7 +147,7 @@ impl ResultSinkExec {
                 "ResultSinkExec: result mode full delivers the whole result, there is no sink".into(),
             ));
         }
-        let keys = KeyColumns::try_new(op, &input.schema(), &columns)?;
+        let keys = key_columns_of(op, &input.schema(), &columns)?;
         let partitions = input.properties().partitioning.partition_count();
         let cache = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(result_mode_schema()),

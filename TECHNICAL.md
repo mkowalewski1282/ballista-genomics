@@ -620,7 +620,7 @@ and `index_build_time`, visible in `EXPLAIN ANALYZE`.
 ## Copy audit
 
 Every hop of the data from the input files to the result, for the nodes of this crate
-(`ResultSinkExec`, `IndexedProbeExec`, `PartialMergeExec`, `FinalMergeExec`) and the kernels
+(`ResultSinkExec`, `ResultStreamExec`, `IndexedProbeExec`, `PartialMergeExec`, `FinalMergeExec`) and the kernels
 they run. "No" means the batches or buffers are passed by reference (`Arc`) or borrowed from a
 mapping; "yes" names the copy and why it is needed. Paths under `vendor/` are abbreviated:
 `ranges/` = `vendor/datafusion-bio-function-ranges/src/`.
@@ -645,7 +645,11 @@ mapping; "yes" names the copy and why it is needed. Paths under `vendor/` are ab
 | merge phase 1: part → merged intervals (`PartialMergeExec`) | `src/two_phase_merge.rs:187`, `ranges/grouped_stream.rs:94` | yes | the kernel collects the part's coordinates per chromosome and sorts them; the merged intervals are new rows |
 | merge: partial results → phase 2 | `src/two_phase_merge.rs:68` | yes (shuffle) | the partial results cross tasks: shuffle file (Arrow IPC, uncompressed) and `SortPreservingMergeExec`; the only data merge exchanges |
 | merge phase 2: glue (`FinalMergeExec`) | `src/two_phase_merge.rs:261` | yes | the glued intervals are new rows (merge's result) |
-| result → sink (`ResultSinkExec`, mode A) | `src/result_sink.rs:105`, `:234` | no (mode `count`); yes (mode `checksum`) | key columns selected by `Arc`; in mode `count` only their lengths are read. Mode `checksum` turns every key column into per-row codes (`src/checksum.rs:65`; chromosomes cast to Utf8 at `:112`, coordinates to `Int64` at `:126`), new vectors per batch |
+| result → sink (`ResultSinkExec`, mode A) | `src/result_sink.rs:111`, `:251` | no (mode `count`); yes (mode `checksum`) | key columns selected by `Arc`; in mode `count` only their lengths are read. Mode `checksum` turns every key column into per-row codes (`src/checksum.rs:65`; chromosomes cast to Utf8 at `:112`, coordinates to `Int64` at `:126`), new vectors per batch |
 | sink → client (mode A) | Ballista shuffle writer, Flight `do_get` | yes (one row per task) | `{rows, checksum}` of each task: 16 bytes per task cross processes |
+| result → stream (`ResultStreamExec`, mode `stream`) | `src/result_stream.rs:127`, `src/result_sink.rs:111` | no | all columns renamed to the normalized schema by `Arc` (`RenamedColumns`); the batches are passed to the sender as they come |
+| stream → socket (mode `stream`, sender) | `src/flight_stream.rs:483` | yes (IPC encoding) | `FlightDataEncoder` writes the buffers of every batch into the body of a Flight message (Arrow IPC, uncompressed, split at about 2 MiB); gRPC frames it for the TCP socket. At most `STREAM_CHANNEL_CAPACITY` (2) batches wait between the operation and the encoder |
+| socket → receiver (mode `stream`, Rust receiver) | `src/flight_stream.rs:220`, arrow-flight `decode.rs:344` | yes (usually) | the message body is wrapped as an Arrow buffer without a copy when it is 64-byte aligned, otherwise copied once to align it; the batch is counted (or hashed, mode `stream-checksum`) and dropped |
+| sink → client (mode `stream`) | Ballista shuffle writer, Flight `do_get` | yes (one row per task) | as in mode A: `{rows, checksum = null}` of each task, after its stream is consumed |
 | result → client (mode `full`) | Ballista shuffle writer, Flight `do_get` | yes | every result row crosses processes (IPC file, then `do_get` with LZ4, [section 7](#7-ballista-55-configuration)) |
 | task plan → executor | `src/indexed_probe.rs` (`task_plan_is_small`) | no data | the plan carries paths, schemas, row ranges and the kernel template, about 7 KB ([section 5](#5-no-table-in-the-plan)) |

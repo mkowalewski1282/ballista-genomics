@@ -1,6 +1,7 @@
 //! A `PhysicalExtensionCodec` for the nodes of this crate - `IndexedProbeExec`
 //! (`indexed_probe.rs`), `PartialMergeExec` and `FinalMergeExec` (`two_phase_merge.rs`), the
-//! result sink of result mode A (`ResultSinkExec`, `result_sink.rs`) - and for the probe scan
+//! result sink of result mode A (`ResultSinkExec`, `result_sink.rs`), the result stream of mode
+//! stream (`ResultStreamExec`, `result_stream.rs`) - and for the probe scan
 //! with row ranges (`DataSourceExec` with `RowRangeParquetSource`, `row_range.rs`).
 //!
 //! A separate codec, not an extension of `physical_codec.rs`, deliberately: that one is
@@ -44,7 +45,9 @@ use crate::dist_options::{IndexMode, ResultMode};
 use crate::dist_payload::{Cols, DistOp, TableRef};
 use crate::indexed_probe::{IndexedProbeExec, ProbeOp};
 use crate::two_phase_merge::{FinalMergeExec, PartialMergeExec};
+use crate::dist_options::StreamEndpoint;
 use crate::result_sink::{NormalizedColumns, ResultSinkExec};
+use crate::result_stream::ResultStreamExec;
 use crate::row_range::{with_row_range, FileRowRange, RowRangeParquetSource};
 
 pub const BIO_PHYS_MAGIC: u32 = 0xD157_0003;
@@ -58,6 +61,7 @@ const TAG_RESULT_SINK: u8 = 6;
 const TAG_INDEXED_PROBE: u8 = 7;
 const TAG_PARTIAL_MERGE: u8 = 8;
 const TAG_FINAL_MERGE: u8 = 9;
+const TAG_RESULT_STREAM: u8 = 10;
 
 #[derive(Debug)]
 pub struct BioRangesPhysicalCodec {
@@ -230,11 +234,52 @@ fn encode_result_sink(sink: &ResultSinkExec, buf: &mut Vec<u8>) {
     write_u8(buf, TAG_RESULT_SINK);
     write_u8(buf, sink.op().tag());
     write_u8(buf, sink.mode() as u8);
-    write_u32(buf, sink.columns().0.len() as u32);
-    for (source, target) in &sink.columns().0 {
+    write_normalized_columns(buf, sink.columns());
+}
+
+fn write_normalized_columns(buf: &mut Vec<u8>, columns: &NormalizedColumns) {
+    write_u32(buf, columns.0.len() as u32);
+    for (source, target) in &columns.0 {
         write_str(buf, source);
         write_str(buf, target);
     }
+}
+
+fn read_normalized_columns(buf: &[u8], pos: &mut usize) -> Result<NormalizedColumns> {
+    let n = read_u32(buf, pos)? as usize;
+    let mut columns = Vec::with_capacity(n);
+    for _ in 0..n {
+        columns.push((read_str(buf, pos)?, read_str(buf, pos)?));
+    }
+    Ok(NormalizedColumns(columns))
+}
+
+/// `ResultStreamExec` (`result_stream.rs`): the operation, the normalized columns and the
+/// client's endpoint with the token of the run.
+fn encode_result_stream(node: &ResultStreamExec, buf: &mut Vec<u8>) {
+    write_magic(buf, BIO_PHYS_MAGIC);
+    write_u8(buf, TAG_RESULT_STREAM);
+    write_u8(buf, node.op().tag());
+    write_normalized_columns(buf, node.columns());
+    write_str(buf, &node.endpoint().url);
+    write_u64(buf, node.endpoint().token);
+}
+
+fn decode_result_stream(
+    buf: &[u8],
+    pos: &mut usize,
+    inputs: &[Arc<dyn ExecutionPlan>],
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let tag = read_u8(buf, pos)?;
+    let op = DistOp::from_tag(tag)
+        .ok_or_else(|| DataFusionError::Internal(format!("ResultStreamExec: invalid operation tag {tag}")))?;
+    let columns = read_normalized_columns(buf, pos)?;
+    let endpoint = StreamEndpoint { url: read_str(buf, pos)?, token: read_u64(buf, pos)? };
+    let input = inputs
+        .first()
+        .ok_or_else(|| DataFusionError::Internal("ResultStreamExec: missing input".into()))?
+        .clone();
+    Ok(Arc::new(ResultStreamExec::try_new(input, op, columns, endpoint)?))
 }
 
 fn decode_result_sink(
@@ -246,16 +291,12 @@ fn decode_result_sink(
     let op = DistOp::from_tag(tag)
         .ok_or_else(|| DataFusionError::Internal(format!("ResultSinkExec: invalid operation tag {tag}")))?;
     let mode = ResultMode::from_tag(read_u8(buf, pos)?)?;
-    let n = read_u32(buf, pos)? as usize;
-    let mut columns = Vec::with_capacity(n);
-    for _ in 0..n {
-        columns.push((read_str(buf, pos)?, read_str(buf, pos)?));
-    }
+    let columns = read_normalized_columns(buf, pos)?;
     let input = inputs
         .first()
         .ok_or_else(|| DataFusionError::Internal("ResultSinkExec: missing input".into()))?
         .clone();
-    Ok(Arc::new(ResultSinkExec::try_new(input, op, mode, NormalizedColumns(columns))?))
+    Ok(Arc::new(ResultSinkExec::try_new(input, op, mode, columns)?))
 }
 
 /// `IndexedProbeExec` (`indexed_probe.rs`): the operation, the query's index options, the
@@ -367,6 +408,10 @@ impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
             encode_result_sink(sink, buf);
             return Ok(());
         }
+        if let Some(stream) = node.downcast_ref::<ResultStreamExec>() {
+            encode_result_stream(stream, buf);
+            return Ok(());
+        }
         if let Some((config, source)) = row_range_scan_parts(&node) {
             return encode_row_range_scan(config, source, buf);
         }
@@ -389,6 +434,7 @@ impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
             TAG_PARTIAL_MERGE | TAG_FINAL_MERGE => decode_two_phase_merge(tag, buf, &mut pos, inputs),
             TAG_ROW_RANGE_SCAN => decode_row_range_scan(buf, &mut pos, registry),
             TAG_RESULT_SINK => decode_result_sink(buf, &mut pos, inputs),
+            TAG_RESULT_STREAM => decode_result_stream(buf, &mut pos, inputs),
             TAG_INDEXED_PROBE => decode_indexed_probe(self, buf, &mut pos, inputs, registry),
             other => Err(DataFusionError::Internal(format!(
                 "BioRangesPhysicalCodec: unknown operation tag {other}"

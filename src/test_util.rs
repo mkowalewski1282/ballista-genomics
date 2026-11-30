@@ -42,3 +42,15 @@ pub fn interval_batch(n: usize, seed: u64) -> RecordBatch {
     .unwrap()
 }
 
+/// A directory of four Parquet files with `rows` random intervals in all (`interval_batch`).
+pub fn parquet_dir(dir: &std::path::Path, rows: usize, seed: u64) -> String {
+    std::fs::create_dir_all(dir).unwrap();
+    for part in 0..4u64 {
+        let batch = interval_batch(rows / 4, seed + part);
+        let file = std::fs::File::create(dir.join(format!("part-{part:05}.parquet"))).unwrap();
+        let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+    dir.to_string_lossy().into_owned()
+}
