@@ -3,7 +3,8 @@
 //! `ResultStreamExec` sits where `ResultSinkExec` sits in result mode A: at the top of the last
 //! stage. Each of its partitions renames the batches of the operation's result to the
 //! normalized schema (a new schema over the same arrays, no data copied; for nearest the sides
-//! are swapped as in `scenario.rs`), sends them over Arrow Flight to the client's receiver
+//! are swapped as in `scenario.rs`), compacts their view columns (`compact_views`), sends them
+//! over Arrow Flight to the client's receiver
 //! (`flight_stream::send_stream`), and emits ONE row `{rows, checksum = null}` once the
 //! receiver has consumed the whole partition. The client compares the sum of `rows` with the
 //! rows it received.
@@ -19,7 +20,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use datafusion::arrow::array::{ArrayRef, UInt64Array};
+use datafusion::arrow::array::{ArrayRef, AsArray, UInt64Array};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result};
@@ -101,6 +103,30 @@ impl DisplayAs for ResultStreamExec {
     }
 }
 
+/// View columns (`Utf8View`, `BinaryView`) keep every data buffer of the arrays they were built
+/// from: `take` in the kernels, `concat_batches` of the indexed input and the Parquet reader
+/// share whole buffers between batches. Arrow IPC sends all of them with every batch, and the
+/// Flight encoder, which sizes messages by the arrays' memory, cuts such a batch into slices of a
+/// few rows, each carrying the buffers again. `gc` copies the views and the bytes they refer to
+/// into fresh buffers; strings of up to 12 bytes - contig names - live in the views themselves,
+/// so no data buffer is left.
+fn compact_views(batch: RecordBatch) -> Result<RecordBatch> {
+    let is_view = |c: &ArrayRef| matches!(c.data_type(), DataType::Utf8View | DataType::BinaryView);
+    if !batch.columns().iter().any(is_view) {
+        return Ok(batch);
+    }
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|c| match c.data_type() {
+            DataType::Utf8View => Arc::new(c.as_string_view().gc()) as ArrayRef,
+            DataType::BinaryView => Arc::new(c.as_binary_view().gc()) as ArrayRef,
+            _ => Arc::clone(c),
+        })
+        .collect();
+    Ok(RecordBatch::try_new(batch.schema(), columns)?)
+}
+
 /// The renamed batches of one partition, with the metrics of the sender.
 struct Outgoing {
     input: SendableRecordBatchStream,
@@ -124,7 +150,7 @@ impl Stream for Outgoing {
             Poll::Ready(next) => next,
         };
         Poll::Ready(next.map(|batch| {
-            let batch = self.renamed.apply(&batch?)?;
+            let batch = compact_views(self.renamed.apply(&batch?)?)?;
             self.output_rows.add(batch.num_rows());
             self.bytes_sent.add(batch.get_array_memory_size());
             self.handed_over = Some(Instant::now());
@@ -307,6 +333,42 @@ mod tests {
         let sink = Arc::new(ResultSinkExec::try_new(input, DistOp::Overlap, ResultMode::Checksum, columns).unwrap());
         let (sum, _) = column_sum(&collect(sink, ctx.task_ctx()).await.unwrap(), 1);
         assert_eq!(summary.checksum.unwrap().hex(), Checksum::from_parts(DistOp::Overlap, INPUT_ROWS, sum).hex());
+    }
+
+    /// A view column taken from a larger array keeps its data buffers (here 1 MiB of a long
+    /// string no row refers to); Arrow IPC would send them with every batch. The node sends the
+    /// views compacted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_exec_compacts_view_columns() {
+        use datafusion::arrow::array::StringViewArray;
+        let rows = 100;
+        let long = "x".repeat(1 << 20);
+        let values: Vec<&str> = (0..rows).map(|_| "chr1").chain([long.as_str()]).collect();
+        let contig = StringViewArray::from_iter_values(values).slice(0, rows);
+        assert!(contig.get_buffer_memory_size() > 1 << 20);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("contig", DataType::Utf8View, false),
+            Field::new("pos_start", DataType::Int32, false),
+            Field::new("pos_end", DataType::Int32, false),
+        ]));
+        let ints = || Arc::new(Int32Array::from_iter_values(0..rows as i32)) as ArrayRef;
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(contig), ints(), ints()]).unwrap();
+        let input =
+            DataSourceExec::from_data_source(MemorySourceConfig::try_new(&[vec![batch]], schema, None).unwrap());
+        let receiver = StreamReceiver::start(DistOp::Subtract, ReceiveMode::Checksum, 7).await.unwrap();
+        let node = Arc::new(
+            ResultStreamExec::try_new(
+                input,
+                DistOp::Subtract,
+                normalized_columns(DistOp::Subtract, &cols()),
+                receiver.endpoint(),
+            )
+            .unwrap(),
+        );
+        collect(Arc::clone(&node) as Arc<dyn ExecutionPlan>, SessionContext::new().task_ctx()).await.unwrap();
+        receiver.finish(rows as u64).await.unwrap();
+        let bytes_sent = node.metrics().unwrap().sum_by_name("bytes_sent").unwrap().as_usize();
+        assert!(bytes_sent < 64 * rows, "{bytes_sent} bytes sent for {rows} rows");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
