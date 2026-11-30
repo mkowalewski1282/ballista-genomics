@@ -24,8 +24,10 @@
 //! The receiver is built into this client, or is external (`--stream-to URL --stream-token
 //! HEX`, e.g. the Python runner of the benchmark). With the built-in receiver `rows` and
 //! `checksum` are the receiver's, checked against the sum of the rows the tasks report
-//! (`extra.stream_rows`), `phases.first_batch_s` is the first received batch, and the timing ends
-//! with the later of the query's end and the last received batch. With an external receiver
+//! (`extra.stream_rows`), `phases.first_batch_s` and `phases.last_batch_s` are the first and the
+//! last received batch, and the timing ends with the later of the query's end and the last
+//! received batch (the query ends after its last stream: Ballista's job status and the summary
+//! rows come after the last batch). With an external receiver
 //! `rows` is the tasks' sum, `checksum` is `null` and the timing ends with the query; the external
 //! receiver keeps its own clock from `extra.t_submit_unix` (wall-clock seconds when the query
 //! is sent) to its last batch, and checks its rows against `rows`. `extra.receiver` is `rust` or
@@ -251,6 +253,8 @@ struct Report {
     result_mode: &'static str,
     t_total_s: f64,
     first_batch_s: f64,
+    /// Mode stream with the built-in receiver: the last received batch.
+    last_batch_s: Option<f64>,
     checksum_s: f64,
     target_partitions: usize,
     peak_rss_bytes: u64,
@@ -334,6 +338,7 @@ async fn run(
         result_mode: ResultMode::Full.as_str(),
         t_total_s: total.as_secs_f64(),
         first_batch_s: first_batch.unwrap_or(total).as_secs_f64(),
+        last_batch_s: None,
         checksum_s,
         target_partitions,
         peak_rss_bytes: peak_rss_bytes()?,
@@ -389,6 +394,7 @@ async fn run_result_mode_a(scenario: &Scenario, options: DistOptions) -> Result<
         result_mode: mode.as_str(),
         t_total_s: total.as_secs_f64(),
         first_batch_s: first_batch.unwrap_or(total).as_secs_f64(),
+        last_batch_s: None,
         checksum_s: 0.0,
         target_partitions,
         peak_rss_bytes: peak_rss_bytes()?,
@@ -421,16 +427,17 @@ async fn run_stream(
     let (stream_rows, _, first_row) = add_up_summary_rows(&ctx, scenario, t0).await?;
     let done = t0.elapsed();
     let t_done_unix = t_submit_unix + done.as_secs_f64();
-    let (rows, checksum, first_batch, total, receiver_name) = match receiver {
-        None => (stream_rows, None, first_row.unwrap_or(done), done, "external"),
+    let (rows, checksum, first_batch, last_batch, total, receiver_name) = match receiver {
+        None => (stream_rows, None, first_row.unwrap_or(done), None, done, "external"),
         Some(receiver) => {
             let summary = receiver.finish(stream_rows).await?;
             let since_t0 = |at: Option<Instant>| at.map(|at| at.saturating_duration_since(t0));
-            let last_batch = since_t0(summary.last_batch).unwrap_or_default();
+            let last_batch = since_t0(summary.last_batch).unwrap_or(done);
             (
                 summary.rows,
                 summary.checksum.map(|c| c.hex()),
                 since_t0(summary.first_batch).unwrap_or(done),
+                Some(last_batch),
                 done.max(last_batch),
                 "rust",
             )
@@ -442,6 +449,7 @@ async fn run_stream(
         result_mode: result_mode_name(ResultMode::Stream, Some(receive)),
         t_total_s: total.as_secs_f64(),
         first_batch_s: first_batch.as_secs_f64(),
+        last_batch_s: last_batch.map(|d| d.as_secs_f64()),
         checksum_s: 0.0,
         target_partitions,
         peak_rss_bytes: peak_rss_bytes()?,
@@ -555,13 +563,14 @@ async fn main() {
                         s.receiver, s.t_submit_unix, s.t_done_unix, s.stream_rows
                     )
                 });
+                let last_batch = r.last_batch_s.map_or(String::new(), |s| format!(", \"last_batch_s\": {s:.6}"));
                 format!(
                     "{{\"rows\": {}, \"checksum\": {}, \"t_total_s\": {:.6}, \
-                     \"phases\": {{\"first_batch_s\": {:.6}}}, \
+                     \"phases\": {{\"first_batch_s\": {:.6}{}}}, \
                      \"extra\": {{\"target_partitions\": {}, \"checksum_s\": {:.9}, \
                      \"result_mode\": \"{}\"{}}}, \
                      \"peak_rss_bytes\": {}}}",
-                    r.rows, checksum, r.t_total_s, r.first_batch_s, r.target_partitions,
+                    r.rows, checksum, r.t_total_s, r.first_batch_s, last_batch, r.target_partitions,
                     r.checksum_s, r.result_mode, stream, r.peak_rss_bytes
                 )
             })

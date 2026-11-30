@@ -19,6 +19,8 @@ from __future__ import annotations
 import json
 import os
 import socket
+import subprocess
+import sys
 import time
 
 import pytest
@@ -122,7 +124,8 @@ def test_stream_modes_match_full(op, parquet_dirs):
         assert extra["receiver"] == "rust"
         assert extra["stream_rows"] == full["rows"]
         assert extra["t_submit_unix"] <= extra["t_done_unix"]
-        assert 0 <= r["phases"]["first_batch_s"] <= r["t_total_s"]
+        phases = r["phases"]
+        assert 0 <= phases["first_batch_s"] <= phases["last_batch_s"] <= r["t_total_s"]
 
 
 def stream_to(url: str, token: int) -> list[str]:
@@ -176,6 +179,29 @@ def test_stream_receiver_closing_mid_stream_fails(parquet_dirs):
         )
     finally:
         receiver.shutdown()
+    assert r.returncode == 1, f"exit code {r.returncode}, stderr: {r.stderr[-3000:]}"
+    assert time.monotonic() - started < 30
+
+
+def test_stream_receiver_killed_mid_stream_fails(parquet_dirs):
+    """The receiver's process dies after the first message of a stream (no gRPC error, the
+    connection breaks): the query fails with exit code 1, nothing hangs."""
+    receiver = subprocess.Popen(
+        [sys.executable, "-m", "tests.support.flight_receivers", "dying"],
+        cwd=BALLISTA_DIR, stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        port = int(receiver.stdout.readline())
+        started = time.monotonic()
+        r = run_client(
+            [*scenario_args("overlap", parquet_dirs), *stream_to(f"grpc://127.0.0.1:{port}", 0xFF)],
+            env=env_with(),
+            timeout=120,
+        )
+        assert receiver.wait(timeout=10) != 0, "the receiver did not die"
+    finally:
+        receiver.kill()
+        receiver.wait()
     assert r.returncode == 1, f"exit code {r.returncode}, stderr: {r.stderr[-3000:]}"
     assert time.monotonic() - started < 30
 

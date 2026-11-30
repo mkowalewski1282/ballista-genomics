@@ -11,6 +11,8 @@ A pyarrow Flight server serves from its construction; `shutdown()` stops it.
 
 from __future__ import annotations
 
+import os
+import sys
 import threading
 
 import pyarrow.flight as flight
@@ -75,3 +77,24 @@ class FailingReceiver(flight.FlightServerBase):
             reader.read_chunk()
         finally:
             raise flight.FlightServerError("the receiver closed the stream")
+
+
+class DyingReceiver(flight.FlightServerBase):
+    """Kills its own process after the first message of a stream: the connection breaks without
+    a gRPC error, as when the runner is killed."""
+
+    def __init__(self):
+        super().__init__("grpc://127.0.0.1:0")
+
+    def do_put(self, context, descriptor, reader, writer):
+        reader.read_chunk()
+        os._exit(9)
+
+
+if __name__ == "__main__":
+    # `python -m tests.support.flight_receivers dying`: prints the port, serves until it dies.
+    if sys.argv[1:] != ["dying"]:
+        sys.exit("usage: python -m tests.support.flight_receivers dying")
+    server = DyingReceiver()
+    print(server.port, flush=True)
+    server.serve()
