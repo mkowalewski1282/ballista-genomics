@@ -2,9 +2,13 @@
 executors, each partition of the last stage returns one row `{rows, checksum}`
 (src/result_sink.rs), and the client adds them up.
 
+Result mode stream (`--result-mode stream-count|stream-checksum`): every partition of the last
+stage sends its batches over Arrow Flight to a receiver (src/result_stream.rs,
+src/flight_stream.rs) - the one built into bench_client, or an external one (`--stream-to`).
+
 The row count and the checksum must be the same as when the whole result is delivered to the
-client (`--result-mode full`, the default); in mode `count` the checksum is not computed and the
-report carries `null`.
+client (`--result-mode full`, the default); in modes `count` and `stream-count` the checksum is
+not computed and the report carries `null`.
 
 A missing binary is an ERROR, not a skip. Build:
 CARGO_BUILD_JOBS=1 cargo build --bins
@@ -14,11 +18,14 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import time
 
 import pytest
 
+from tests.support.flight_receivers import STREAM_END_MARKER, CountingReceiver, FailingReceiver
 from tests.support.ops import OPS, UNARY_OPS
-from tests.test_ballista_parquet import check_result, op_args, run_client
+from tests.test_ballista_parquet import BALLISTA_DIR, check_result, op_args, run_client
 
 
 def env_with(**extra: str) -> dict[str, str]:
@@ -97,3 +104,92 @@ def test_stream_cli_usage_errors(extra_args, message, parquet_dirs):
     assert r.returncode == 2, f"exit code {r.returncode}, stderr: {r.stderr}"
     assert message in r.stderr
     assert r.stdout == ""
+
+
+@pytest.mark.parametrize("op", OPS)
+def test_stream_modes_match_full(op, parquet_dirs):
+    args = scenario_args(op, parquet_dirs)
+    full = report(args)
+    count = report([*args, "--result-mode", "stream-count"])
+    checksum = report([*args, "--result-mode", "stream-checksum"])
+    assert count["rows"] == full["rows"]
+    assert count["checksum"] is None
+    assert checksum["rows"] == full["rows"]
+    assert checksum["checksum"] == full["checksum"]
+    for r, mode in ((count, "stream-count"), (checksum, "stream-checksum")):
+        extra = r["extra"]
+        assert extra["result_mode"] == mode
+        assert extra["receiver"] == "rust"
+        assert extra["stream_rows"] == full["rows"]
+        assert extra["t_submit_unix"] <= extra["t_done_unix"]
+        assert 0 <= r["phases"]["first_batch_s"] <= r["t_total_s"]
+
+
+def stream_to(url: str, token: int) -> list[str]:
+    return ["--result-mode", "stream-count", "--stream-to", url, "--stream-token", f"{token:x}"]
+
+
+def test_stream_to_external_receiver(parquet_dirs):
+    args = scenario_args("overlap", parquet_dirs)
+    full = report(args)
+    token = 0x00C0_FFEE_0000_0001
+    receiver = CountingReceiver(token)
+    try:
+        r = report([*args, *stream_to(receiver.url, token)])
+    finally:
+        receiver.shutdown()
+    assert receiver.errors == []
+    assert receiver.rows == r["rows"] == full["rows"]
+    assert receiver.streams
+    assert r["checksum"] is None
+    assert r["extra"]["receiver"] == "external"
+    assert r["extra"]["stream_rows"] == full["rows"]
+    assert r["extra"]["t_submit_unix"] <= r["extra"]["t_done_unix"]
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_stream_to_unreachable_endpoint_fails_fast(parquet_dirs):
+    started = time.monotonic()
+    r = run_client(
+        [*scenario_args("overlap", parquet_dirs), *stream_to(f"grpc://127.0.0.1:{free_port()}", 0xFF)],
+        env=env_with(),
+        timeout=120,
+    )
+    assert r.returncode == 1, f"exit code {r.returncode}, stderr: {r.stderr[-3000:]}"
+    assert time.monotonic() - started < 30
+    assert "stream to grpc://127.0.0.1" in r.stderr, r.stderr[-3000:]
+
+
+def test_stream_receiver_closing_mid_stream_fails(parquet_dirs):
+    receiver = FailingReceiver()
+    started = time.monotonic()
+    try:
+        r = run_client(
+            [*scenario_args("overlap", parquet_dirs), *stream_to(receiver.url, 0xFF)],
+            env=env_with(),
+            timeout=120,
+        )
+    finally:
+        receiver.shutdown()
+    assert r.returncode == 1, f"exit code {r.returncode}, stderr: {r.stderr[-3000:]}"
+    assert time.monotonic() - started < 30
+
+
+def test_stream_explain_shows_the_stream_sink(parquet_dirs, tmp_path):
+    plan = tmp_path / "plan.txt"
+    r = run_client(
+        [*scenario_args("overlap", parquet_dirs), "--result-mode", "stream-count", "--explain-analyze", str(plan)],
+        env=env_with(),
+    )
+    assert r.returncode == 0, f"exit code {r.returncode}, stderr: {r.stderr[-3000:]}"
+    assert "ResultStreamExec: op=overlap" in plan.read_text()
+
+
+def test_end_marker_matches_the_sender():
+    source = (BALLISTA_DIR / "src" / "flight_stream.rs").read_text()
+    assert f'STREAM_END_MARKER: &[u8] = b"{STREAM_END_MARKER.decode()}";' in source

@@ -22,7 +22,14 @@
 //! `stream`: every partition of the last stage sends its batches to a Flight receiver while they
 //! are computed; the receiver counts them (and, in `stream-checksum`, computes the checksum).
 //! The receiver is built into this client, or is external (`--stream-to URL --stream-token
-//! HEX`, e.g. the Python runner of the benchmark). Cluster mode as in `dist_ops`:
+//! HEX`, e.g. the Python runner of the benchmark). With the built-in receiver `rows` and
+//! `checksum` are the receiver's, checked against the sum of the rows the tasks report
+//! (`extra.stream_rows`), `phases.first_batch_s` is the first received batch, and the timing ends
+//! with the later of the query's end and the last received batch. With an external receiver
+//! `rows` is the tasks' sum, `checksum` is `null` and the timing ends with the query; the external
+//! receiver keeps its own clock from `extra.t_submit_unix` (wall-clock seconds when the query
+//! is sent) to its last batch, and checks its rows against `rows`. `extra.receiver` is `rust` or
+//! `external`; `extra.t_done_unix` is the wall-clock end of the query. Cluster mode as in `dist_ops`:
 //! `BALLISTA_SCHEDULER_URL` -> an external scheduler, unset -> in-process standalone.
 //! `--output` additionally writes the result to Parquet (correctness tests).
 //!
@@ -36,15 +43,16 @@
 //! Exit codes: 0 - success, 1 - execution error, 2 - bad arguments or environment.
 
 use std::fs::File;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ballista_core::extension::SessionConfigExt;
 use ballista_genomics::checksum::Checksum;
 use ballista_genomics::cli::{optional, parse_flags, required};
 use ballista_genomics::cluster::bio_ballista_config;
 use ballista_genomics::dist_options::{
-    result_mode_from_cli, DistOptions, ReceiveMode, ResultMode, StreamEndpoint,
+    fresh_query_id, result_mode_from_cli, DistOptions, ReceiveMode, ResultMode, StreamEndpoint,
 };
+use ballista_genomics::flight_stream::StreamReceiver;
 use ballista_genomics::dist_udtf::remove_issued_index_dirs;
 use ballista_genomics::runner::{
     connect_with_options, extract_text, grpc_max_message_bytes, target_partitions,
@@ -237,29 +245,62 @@ fn peak_rss_bytes() -> std::io::Result<u64> {
 
 struct Report {
     rows: u64,
-    /// `None` in result mode `count`.
+    /// `None` in result modes `count` and `stream-count`, and with an external receiver.
     checksum: Option<String>,
-    result_mode: ResultMode,
+    /// The `--result-mode` value.
+    result_mode: &'static str,
     t_total_s: f64,
     first_batch_s: f64,
     checksum_s: f64,
     target_partitions: usize,
     peak_rss_bytes: u64,
+    /// Mode stream only.
+    stream: Option<StreamReport>,
+}
+
+struct StreamReport {
+    /// `rust` (the built-in receiver) or `external`.
+    receiver: &'static str,
+    t_submit_unix: f64,
+    t_done_unix: f64,
+    /// The sum of the rows the tasks of the last stage report.
+    stream_rows: u64,
+}
+
+/// The `--result-mode` value of a mode.
+fn result_mode_name(mode: ResultMode, receive: Option<ReceiveMode>) -> &'static str {
+    match (mode, receive) {
+        (ResultMode::Stream, Some(ReceiveMode::Checksum)) => "stream-checksum",
+        (ResultMode::Stream, _) => "stream-count",
+        (mode, _) => mode.as_str(),
+    }
+}
+
+fn unix_now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+/// A token for the streams of one run: the time, the process id and a counter, folded to 64 bits.
+fn fresh_stream_token() -> u64 {
+    let id = fresh_query_id();
+    (id as u64) ^ ((id >> 64) as u64)
 }
 
 async fn run(
     scenario: &Scenario,
     output: Option<&str>,
     options: DistOptions,
-    _receive: Option<ReceiveMode>,
+    receive: Option<ReceiveMode>,
 ) -> Result<Report> {
-    if options.result_mode.is_mode_a() {
-        return run_result_mode_a(scenario, options).await;
-    }
-    if options.result_mode == ResultMode::Stream {
-        return Err(DataFusionError::NotImplemented(
-            "result mode stream: the receiver is not available yet".into(),
-        ));
+    match options.result_mode {
+        ResultMode::Count | ResultMode::Checksum => return run_result_mode_a(scenario, options).await,
+        ResultMode::Stream => {
+            let receive = receive
+                .ok_or_else(|| DataFusionError::Internal("result mode stream without a receiver mode".into()))?;
+            let external = options.stream_endpoint.clone();
+            return run_stream(scenario, options, receive, external).await;
+        }
+        ResultMode::Full => {}
     }
     let ctx = connect_with_options(options).await?;
     let target_partitions = ctx.state().config().target_partitions();
@@ -290,32 +331,33 @@ async fn run(
     Ok(Report {
         rows: checksum.rows(),
         checksum: Some(checksum.hex()),
-        result_mode: ResultMode::Full,
+        result_mode: ResultMode::Full.as_str(),
         t_total_s: total.as_secs_f64(),
         first_batch_s: first_batch.unwrap_or(total).as_secs_f64(),
         checksum_s,
         target_partitions,
         peak_rss_bytes: peak_rss_bytes()?,
+        stream: None,
     })
 }
 
-/// Result mode A: the client receives one row `{rows, checksum}` per partition of the last
-/// stage and adds them up; the timing ends with the last of these rows.
-async fn run_result_mode_a(scenario: &Scenario, options: DistOptions) -> Result<Report> {
-    let mode = options.result_mode;
-    let ctx = connect_with_options(options).await?;
-    let target_partitions = ctx.state().config().target_partitions();
-    reset_peak_rss()?;
-    let t0 = Instant::now();
+/// The summary rows `{rows, checksum}` of the partitions of the last stage (mode A and mode
+/// stream), added up: the rows, the sum of the partial checksums (null ones skipped) and the time
+/// of the first row since `t0`.
+async fn add_up_summary_rows(
+    ctx: &SessionContext,
+    scenario: &Scenario,
+    t0: Instant,
+) -> Result<(u64, u64, Option<Duration>)> {
     let mut stream = ctx.sql(&scenario.result_mode_sql()).await?.execute_stream().await?;
     let (mut rows, mut sum) = (0u64, 0u64);
-    let mut first_batch: Option<Duration> = None;
+    let mut first_row: Option<Duration> = None;
     while let Some(batch) = stream.next().await {
         let batch = batch?;
-        first_batch.get_or_insert_with(|| t0.elapsed());
+        first_row.get_or_insert_with(|| t0.elapsed());
         let column = |i: usize| {
             batch.column(i).as_any().downcast_ref::<UInt64Array>().cloned().ok_or_else(|| {
-                DataFusionError::Internal("result mode A: expected UInt64 rows and checksum".into())
+                DataFusionError::Internal("summary rows: expected UInt64 rows and checksum".into())
             })
         };
         let (part_rows, part_sums) = (column(0)?, column(1)?);
@@ -326,34 +368,108 @@ async fn run_result_mode_a(scenario: &Scenario, options: DistOptions) -> Result<
             }
         }
     }
+    Ok((rows, sum, first_row))
+}
+
+/// Result mode A: the client receives one row `{rows, checksum}` per partition of the last
+/// stage and adds them up; the timing ends with the last of these rows.
+async fn run_result_mode_a(scenario: &Scenario, options: DistOptions) -> Result<Report> {
+    let mode = options.result_mode;
+    let ctx = connect_with_options(options).await?;
+    let target_partitions = ctx.state().config().target_partitions();
+    reset_peak_rss()?;
+    let t0 = Instant::now();
+    let (rows, sum, first_batch) = add_up_summary_rows(&ctx, scenario, t0).await?;
     let total = t0.elapsed();
     let checksum = (mode == ResultMode::Checksum)
         .then(|| Checksum::from_parts(scenario.op, rows, sum).hex());
     Ok(Report {
         rows,
         checksum,
-        result_mode: mode,
+        result_mode: mode.as_str(),
         t_total_s: total.as_secs_f64(),
         first_batch_s: first_batch.unwrap_or(total).as_secs_f64(),
         checksum_s: 0.0,
         target_partitions,
         peak_rss_bytes: peak_rss_bytes()?,
+        stream: None,
+    })
+}
+
+/// Result mode stream: the tasks of the last stage send the result to a Flight receiver - the
+/// built-in one (`external` = `None`) or an external one - and return one row each with the
+/// number of rows they sent. See the module documentation for what the report carries.
+async fn run_stream(
+    scenario: &Scenario,
+    options: DistOptions,
+    receive: ReceiveMode,
+    external: Option<StreamEndpoint>,
+) -> Result<Report> {
+    let (receiver, endpoint) = match external {
+        Some(endpoint) => (None, endpoint),
+        None => {
+            let receiver = StreamReceiver::start(scenario.op, receive, fresh_stream_token()).await?;
+            let endpoint = receiver.endpoint();
+            (Some(receiver), endpoint)
+        }
+    };
+    let ctx = connect_with_options(options.with_stream_endpoint(endpoint)).await?;
+    let target_partitions = ctx.state().config().target_partitions();
+    reset_peak_rss()?;
+    let t_submit_unix = unix_now();
+    let t0 = Instant::now();
+    let (stream_rows, _, first_row) = add_up_summary_rows(&ctx, scenario, t0).await?;
+    let done = t0.elapsed();
+    let t_done_unix = t_submit_unix + done.as_secs_f64();
+    let (rows, checksum, first_batch, total, receiver_name) = match receiver {
+        None => (stream_rows, None, first_row.unwrap_or(done), done, "external"),
+        Some(receiver) => {
+            let summary = receiver.finish(stream_rows).await?;
+            let since_t0 = |at: Option<Instant>| at.map(|at| at.saturating_duration_since(t0));
+            let last_batch = since_t0(summary.last_batch).unwrap_or_default();
+            (
+                summary.rows,
+                summary.checksum.map(|c| c.hex()),
+                since_t0(summary.first_batch).unwrap_or(done),
+                done.max(last_batch),
+                "rust",
+            )
+        }
+    };
+    Ok(Report {
+        rows,
+        checksum,
+        result_mode: result_mode_name(ResultMode::Stream, Some(receive)),
+        t_total_s: total.as_secs_f64(),
+        first_batch_s: first_batch.as_secs_f64(),
+        checksum_s: 0.0,
+        target_partitions,
+        peak_rss_bytes: peak_rss_bytes()?,
+        stream: Some(StreamReport { receiver: receiver_name, t_submit_unix, t_done_unix, stream_rows }),
     })
 }
 
 /// An extra, unmeasured run: the EXPLAIN ANALYZE plan with operator metrics, written to a
-/// file. Returns the number of bytes written. In result mode A the plan includes the sink.
+/// file. Returns the number of bytes written. In result mode A the plan includes the sink; in
+/// mode stream the plan's tasks send their result, to the built-in receiver unless `--stream-to`
+/// names one (the received rows are not checked: the run is not measured).
 async fn explain(
     scenario: &Scenario,
     file: &str,
     options: DistOptions,
-    _receive: Option<ReceiveMode>,
+    receive: Option<ReceiveMode>,
 ) -> Result<usize> {
-    if options.result_mode == ResultMode::Stream {
-        return Err(DataFusionError::NotImplemented(
-            "result mode stream: the receiver is not available yet".into(),
-        ));
-    }
+    let receiver = match (options.result_mode, &options.stream_endpoint) {
+        (ResultMode::Stream, None) => Some(
+            StreamReceiver::start(scenario.op, receive.unwrap_or(ReceiveMode::Count), fresh_stream_token())
+                .await?,
+        ),
+        _ => None,
+    };
+    let options = match &receiver {
+        Some(receiver) => options.with_stream_endpoint(receiver.endpoint()),
+        None => options,
+    };
     let sql = if options.result_mode.returns_summary() {
         scenario.result_mode_sql()
     } else {
@@ -432,14 +548,21 @@ async fn main() {
         Mode::Run { scenario, output, options, receive } => {
             run(&scenario, output.as_deref(), options, receive).await.map(|r| {
                 let checksum = r.checksum.map_or("null".to_string(), |c| format!("\"{c}\""));
+                let stream = r.stream.map_or(String::new(), |s| {
+                    format!(
+                        ", \"receiver\": \"{}\", \"t_submit_unix\": {:.6}, \
+                         \"t_done_unix\": {:.6}, \"stream_rows\": {}",
+                        s.receiver, s.t_submit_unix, s.t_done_unix, s.stream_rows
+                    )
+                });
                 format!(
                     "{{\"rows\": {}, \"checksum\": {}, \"t_total_s\": {:.6}, \
                      \"phases\": {{\"first_batch_s\": {:.6}}}, \
                      \"extra\": {{\"target_partitions\": {}, \"checksum_s\": {:.9}, \
-                     \"result_mode\": \"{}\"}}, \
+                     \"result_mode\": \"{}\"{}}}, \
                      \"peak_rss_bytes\": {}}}",
                     r.rows, checksum, r.t_total_s, r.first_batch_s, r.target_partitions,
-                    r.checksum_s, r.result_mode.as_str(), r.peak_rss_bytes
+                    r.checksum_s, r.result_mode, stream, r.peak_rss_bytes
                 )
             })
         }
