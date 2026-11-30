@@ -632,13 +632,14 @@ over Flight `do_get` (LZ4, [section 7](#7-ballista-55-configuration)) once the j
 while it is computed, with Ballista unchanged:
 
 ```text
-kernel → ResultStreamExec (rename, no copy) → channel (2 batches) → Flight do_put (IPC, no compression)
+kernel → ResultStreamExec (rename, no copy; view columns compacted) → channel (2 batches) → Flight do_put (IPC, no compression)
        → receiver: count (stream-count) or count + checksum (stream-checksum), batch dropped
 ResultStreamExec → {rows, checksum = null} → ShuffleWriterExec → client (P summary rows)
 ```
 
 - **Endpoint and token.** The client starts the receiver (or is given one, `--stream-to URL
-  --stream-token HEX`) and puts its address and a random 64-bit token into the query options
+  --stream-token HEX`) and puts its address and a 64-bit token (from the time, the process id and a counter, unique per
+  run) into the query options
   (`DistOptions.stream_endpoint`, `src/dist_options.rs`). They travel with the query to the
   scheduler and every executor, and `ResultStreamExec` carries them through the physical codec
   (`src/bio_phys_codec.rs`, tag 10). Mode `stream` without an endpoint is a plan error.
@@ -659,10 +660,19 @@ ResultStreamExec → {rows, checksum = null} → ShuffleWriterExec → client (P
   the tasks report: a missing stream, or a task that Ballista retried after its first attempt
   had sent its rows (the retry sends them again under a new id), makes them differ, and the run
   fails.
-- **Bounded memory.** The sender holds at most `STREAM_CHANNEL_CAPACITY` (2) batches between the
-  operation and the encoder; the encoder splits batches into messages of about 2 MiB, and HTTP/2
-  flow control (tonic's default windows) holds the task back when the receiver does not keep
-  up. The receiver keeps no batch after counting it. Neither side buffers the result.
+- **Bounded memory.** Per stream, the sender holds one batch taken from the operation, at most
+  `STREAM_CHANNEL_CAPACITY` (2) batches in the channel, the messages of one batch in the encoder
+  (it splits batches into messages of about 2 MiB), one encoded message in tonic and at most the
+  receiver's HTTP/2 window in flight; flow control holds the task back when the receiver does
+  not keep up. The receiver holds its window, one message in tonic's buffer and one decoded
+  batch, dropped after counting. Neither side buffers the result.
+- **HTTP/2 windows of the built-in receiver** (`ReceiverWindows::TUNED`,
+  `src/flight_stream.rs`): 8 MiB per stream and per connection (every stream has its own
+  connection) and 1 MiB frames. With hyper's server defaults (1 MiB windows, 16 KiB frames) a
+  sender stalls after 1 MiB while the receiver decodes a message of about 2 MiB, because tonic
+  reads the body only when it needs the next message. The window also bounds what the receiver
+  holds per stream. `stream_throughput` (an ignored unit test in `src/flight_stream.rs`, run in
+  release) compares both settings.
 - **Time limits.** A sender that cannot connect within `STREAM_CONNECT_TIMEOUT` (5 s) fails its
   task; a broken connection fails the task at once, and so the query. After the query the
   receiver waits at most `STREAM_FINISH_TIMEOUT` (30 s) for streams that are still open, then
@@ -673,14 +683,21 @@ ResultStreamExec → {rows, checksum = null} → ShuffleWriterExec → client (P
   receiver - the Python runner of the benchmark - follows the same protocol;
   `tests/support/flight_receivers.py` is a minimal one.
 - **Timing.** With the built-in receiver `t_total_s` runs from sending the query to the later of
-  the query's end and the last received batch, and `phases.first_batch_s` is the first received
-  batch. With an external receiver `bench_client` reports the query's time and the wall-clock
+  the query's end and the last received batch, and `phases.first_batch_s` and
+  `phases.last_batch_s` are the first and the last received batch. The query ends after its
+  last stream (the client polls Ballista's job status, then fetches the summary rows), so
+  `t_total_s - phases.last_batch_s` is what completing the query adds. With an external receiver `bench_client` reports the query's time and the wall-clock
   instants `extra.t_submit_unix` and `extra.t_done_unix`, from which the receiver measures to its
   own last batch.
-- **Metrics** of `ResultStreamExec` in `EXPLAIN ANALYZE`: `output_rows` (rows sent),
-  `bytes_sent` (Arrow memory size of the batches sent) and `send_time` (the time between handing
-  a batch to the sender and asking the operation for the next one: waiting for room in the
-  channel, i.e. for the receiver).
+- **Metrics** of `ResultStreamExec` in `EXPLAIN ANALYZE`: `output_rows` (the rows sent; the node
+  itself emits one summary row per partition), `bytes_sent` (the Arrow memory size of the batches
+  sent, `get_array_memory_size`: buffers shared by several batches are counted with each; not
+  the bytes on the wire) and `send_time` (the time between handing a batch to the sender and
+  asking the operation for the next one: waiting for room in the channel, i.e. for the
+  receiver).
+- **Shutdown.** `finish` stops the receiver's accept loop gracefully (at most 5 s, then it is
+  aborted); dropping a `StreamReceiver` aborts it. Connections tonic has already accepted run
+  in tasks of their own until their streams end; `bench_client` exits right after `finish`.
 
 ## Copy audit
 
@@ -712,9 +729,10 @@ mapping; "yes" names the copy and why it is needed. Paths under `vendor/` are ab
 | merge phase 2: glue (`FinalMergeExec`) | `src/two_phase_merge.rs:261` | yes | the glued intervals are new rows (merge's result) |
 | result → sink (`ResultSinkExec`, mode A) | `src/result_sink.rs:111`, `:251` | no (mode `count`); yes (mode `checksum`) | key columns selected by `Arc`; in mode `count` only their lengths are read. Mode `checksum` turns every key column into per-row codes (`src/checksum.rs:65`; chromosomes cast to Utf8 at `:112`, coordinates to `Int64` at `:126`), new vectors per batch |
 | sink → client (mode A) | Ballista shuffle writer, Flight `do_get` | yes (one row per task) | `{rows, checksum}` of each task: 16 bytes per task cross processes |
-| result → stream (`ResultStreamExec`, mode `stream`) | `src/result_stream.rs:127`, `src/result_sink.rs:111` | no | all columns renamed to the normalized schema by `Arc` (`RenamedColumns`); the batches are passed to the sender as they come |
-| stream → socket (mode `stream`, sender) | `src/flight_stream.rs:472` | yes (IPC encoding) | `FlightDataEncoder` writes the buffers of every batch into the body of a Flight message (Arrow IPC, uncompressed, split at about 2 MiB); gRPC frames it for the TCP socket. At most `STREAM_CHANNEL_CAPACITY` (2) batches wait between the operation and the encoder |
-| socket → receiver (mode `stream`, Rust receiver) | `src/flight_stream.rs:206`, arrow-flight `decode.rs:344` | yes (usually) | the message body is wrapped as an Arrow buffer without a copy when it is 64-byte aligned, otherwise copied once to align it; the batch is counted (or hashed, mode `stream-checksum`) and dropped |
+| result → stream (`ResultStreamExec`, mode `stream`) | `src/result_stream.rs:153`, `src/result_sink.rs:111` | no | all columns renamed to the normalized schema by `Arc` (`RenamedColumns`); the batches are passed to the sender as they come |
+| view columns → sender (mode `stream`) | `src/result_stream.rs:113` (`compact_views`) | yes (`Utf8View`, `BinaryView` columns) | `gc` copies the views (16 bytes per row) and the bytes of strings longer than 12; without it every batch carries all data buffers of the arrays it was taken from (`take`, `concat_batches`, Parquet pages), and Arrow IPC sends them all: 1078 instead of 48 bytes per row of overlap fBrain-DS14718 × exons |
+| stream → socket (mode `stream`, sender) | `src/flight_stream.rs:505`, prost `encoding.rs:663` | yes (twice) | `FlightDataEncoder` writes the buffers of every batch into the body of a Flight message (Arrow IPC, uncompressed, split at about 2 MiB); prost then copies the message into tonic's send buffer, which hyper writes to the TCP socket. At most `STREAM_CHANNEL_CAPACITY` (2) batches wait between the operation and the encoder |
+| socket → receiver (mode `stream`, Rust receiver) | `src/flight_stream.rs:230`, tonic `codec/decode.rs:281`, arrow-flight `decode.rs:344` | yes (once or twice) | tonic copies the HTTP/2 frames of a message into its decode buffer; the message body is then wrapped as an Arrow buffer without a copy when it is 64-byte aligned, otherwise copied once more to align it; the batch is counted (or hashed, mode `stream-checksum`) and dropped |
 | sink → client (mode `stream`) | Ballista shuffle writer, Flight `do_get` | yes (one row per task) | as in mode A: `{rows, checksum = null}` of each task, after its stream is consumed |
 | result → client (mode `full`) | Ballista shuffle writer, Flight `do_get` | yes | every result row crosses processes (IPC file, then `do_get` with LZ4, [section 7](#7-ballista-55-configuration)) |
 | task plan → executor | `src/indexed_probe.rs` (`task_plan_is_small`) | no data | the plan carries paths, schemas, row ranges and the kernel template, about 7 KB ([section 5](#5-no-table-in-the-plan)) |
