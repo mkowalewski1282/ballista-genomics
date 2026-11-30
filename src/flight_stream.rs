@@ -721,7 +721,8 @@ mod tests {
     /// with hyper's default HTTP/2 settings and with `ReceiverWindows::TUNED`. Batches of 8192
     /// rows like an overlap result (two Utf8 contigs, four Int64 coordinates). Run in release:
     /// `cargo test --release --lib stream_throughput -- --ignored --nocapture`;
-    /// `STREAM_BENCH_MB` = megabytes per run (default 4000).
+    /// `STREAM_BENCH_MB` = megabytes per run (default 4000); `STREAM_BENCH_URL` = an external
+    /// receiver (`grpc://host:port`) instead of the built-in one, e.g. a pyarrow Flight server.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "throughput diagnostics, run in release"]
     async fn stream_throughput() {
@@ -735,10 +736,22 @@ mod tests {
         let total_mb: usize = std::env::var("STREAM_BENCH_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
         let batches_total = total_mb * 1_000_000 / batch_bytes;
         println!("batch: {rows} rows, {batch_bytes} B ({:.1} B/row); {batches_total} batches per run", batch_bytes as f64 / rows as f64);
-        for (name, windows) in [("hyper default", ReceiverWindows::HYPER_DEFAULT), ("tuned", ReceiverWindows::TUNED)] {
+        let external = std::env::var("STREAM_BENCH_URL").ok();
+        let settings: &[(&str, ReceiverWindows)] = match external {
+            Some(_) => &[("external", ReceiverWindows::TUNED)],
+            None => &[("hyper default", ReceiverWindows::HYPER_DEFAULT), ("tuned", ReceiverWindows::TUNED)],
+        };
+        for &(name, windows) in settings {
             for p in [1usize, 4, 8] {
-                let receiver = StreamReceiver::start_with(DistOp::Overlap, ReceiveMode::Count, TOKEN, windows).await.unwrap();
-                let endpoint = receiver.endpoint();
+                let receiver = match external {
+                    Some(_) => None,
+                    None => Some(StreamReceiver::start_with(DistOp::Overlap, ReceiveMode::Count, TOKEN, windows).await.unwrap()),
+                };
+                let endpoint = match (&external, &receiver) {
+                    (Some(url), _) => StreamEndpoint { url: url.clone(), token: TOKEN },
+                    (None, Some(receiver)) => receiver.endpoint(),
+                    (None, None) => unreachable!(),
+                };
                 let started = Instant::now();
                 let sends: Vec<_> = (0..p)
                     .map(|k| {
@@ -755,7 +768,9 @@ mod tests {
                     sent += send.await.unwrap();
                 }
                 let elapsed = started.elapsed().as_secs_f64();
-                receiver.finish(sent).await.unwrap();
+                if let Some(receiver) = receiver {
+                    receiver.finish(sent).await.unwrap();
+                }
                 println!(
                     "{name:>13} P={p}: {elapsed:.2} s, {:.2} GB/s",
                     (batches_total * batch_bytes) as f64 / elapsed / 1e9
