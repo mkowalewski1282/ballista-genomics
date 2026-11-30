@@ -70,6 +70,30 @@ const MAX_MESSAGE_BYTES: usize = 256 << 20;
 /// The longest the receiver's graceful shutdown may take before the server is aborted.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
+/// HTTP/2 settings of the built-in receiver. hyper's server defaults (1 MiB stream and
+/// connection windows, 16 KiB frames) stall a sender after 1 MiB while the receiver decodes a
+/// message of about 2 MiB: tonic reads the body only when it needs the next message. Every
+/// stream has its own connection, so the connection window equals the stream window; the
+/// receiver holds at most this much per stream.
+#[derive(Debug, Clone, Copy)]
+pub struct ReceiverWindows {
+    pub stream_window_bytes: Option<u32>,
+    pub connection_window_bytes: Option<u32>,
+    pub max_frame_bytes: Option<u32>,
+}
+
+impl ReceiverWindows {
+    /// The settings of `StreamReceiver::start`.
+    pub const TUNED: Self = Self {
+        stream_window_bytes: Some(8 << 20),
+        connection_window_bytes: Some(8 << 20),
+        max_frame_bytes: Some(1 << 20),
+    };
+    /// hyper's server defaults (diagnostics).
+    pub const HYPER_DEFAULT: Self =
+        Self { stream_window_bytes: None, connection_window_bytes: None, max_frame_bytes: None };
+}
+
 /// What the receiver got from all streams of a run.
 #[derive(Debug, Clone)]
 pub struct ReceivedSummary {
@@ -313,6 +337,11 @@ pub struct StreamReceiver {
 impl StreamReceiver {
     /// Starts the Flight server on `127.0.0.1:0`, accepting the streams of `token`.
     pub async fn start(op: DistOp, mode: ReceiveMode, token: u64) -> Result<Self> {
+        Self::start_with(op, mode, token, ReceiverWindows::TUNED).await
+    }
+
+    /// As `start`, with the given HTTP/2 settings.
+    pub async fn start_with(op: DistOp, mode: ReceiveMode, token: u64, windows: ReceiverWindows) -> Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
         let shared = Arc::new(Shared {
@@ -330,7 +359,11 @@ impl StreamReceiver {
             socket
         });
         let (shutdown, signal) = oneshot::channel::<()>();
-        let server = tokio::spawn(Server::builder().add_service(service).serve_with_incoming_shutdown(
+        let mut server = Server::builder()
+            .initial_stream_window_size(windows.stream_window_bytes)
+            .initial_connection_window_size(windows.connection_window_bytes)
+            .max_frame_size(windows.max_frame_bytes);
+        let server = tokio::spawn(server.add_service(service).serve_with_incoming_shutdown(
             incoming,
             async {
                 let _ = signal.await;
@@ -397,6 +430,8 @@ impl StreamReceiver {
     }
 }
 
+/// Aborts the accept loop. Connections already accepted run in tasks of their own (tonic) until
+/// their streams end; they only touch the receiver's shared state.
 impl Drop for StreamReceiver {
     fn drop(&mut self) {
         if let Some(server) = self.server.take() {
@@ -680,5 +715,52 @@ mod tests {
         let result = send_stream(&endpoint, "t0/0", schema(), batches(&[1])).await;
         assert!(result.is_err());
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    /// Diagnostics, not a unit test: GB/s of P concurrent streams into the built-in receiver,
+    /// with hyper's default HTTP/2 settings and with `ReceiverWindows::TUNED`. Batches of 8192
+    /// rows like an overlap result (two Utf8 contigs, four Int64 coordinates). Run in release:
+    /// `cargo test --release --lib stream_throughput -- --ignored --nocapture`;
+    /// `STREAM_BENCH_MB` = megabytes per run (default 4000).
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "throughput diagnostics, run in release"]
+    async fn stream_throughput() {
+        let rows = 8192usize;
+        let chrom = |k: usize| {
+            Arc::new(StringArray::from_iter_values((0..rows).map(|i| format!("chr{}", (i * 7 + k) % 22 + 1)))) as ArrayRef
+        };
+        let int = |k: i64| Arc::new(Int64Array::from_iter_values((0..rows as i64).map(|i| (i * 37 + k) % 248_000_000))) as ArrayRef;
+        let batch = RecordBatch::try_new(schema(), vec![chrom(0), int(0), int(150), chrom(3), int(20), int(170)]).unwrap();
+        let batch_bytes = batch.get_array_memory_size();
+        let total_mb: usize = std::env::var("STREAM_BENCH_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
+        let batches_total = total_mb * 1_000_000 / batch_bytes;
+        println!("batch: {rows} rows, {batch_bytes} B ({:.1} B/row); {batches_total} batches per run", batch_bytes as f64 / rows as f64);
+        for (name, windows) in [("hyper default", ReceiverWindows::HYPER_DEFAULT), ("tuned", ReceiverWindows::TUNED)] {
+            for p in [1usize, 4, 8] {
+                let receiver = StreamReceiver::start_with(DistOp::Overlap, ReceiveMode::Count, TOKEN, windows).await.unwrap();
+                let endpoint = receiver.endpoint();
+                let started = Instant::now();
+                let sends: Vec<_> = (0..p)
+                    .map(|k| {
+                        let (endpoint, batch) = (endpoint.clone(), batch.clone());
+                        let n = batches_total / p + usize::from(k < batches_total % p);
+                        tokio::spawn(async move {
+                            let input = stream::iter(std::iter::repeat_n(batch, n).map(Ok));
+                            send_stream(&endpoint, &format!("t{k}/0"), schema(), input).await.unwrap()
+                        })
+                    })
+                    .collect();
+                let mut sent = 0;
+                for send in sends {
+                    sent += send.await.unwrap();
+                }
+                let elapsed = started.elapsed().as_secs_f64();
+                receiver.finish(sent).await.unwrap();
+                println!(
+                    "{name:>13} P={p}: {elapsed:.2} s, {:.2} GB/s",
+                    (batches_total * batch_bytes) as f64 / elapsed / 1e9
+                );
+            }
+        }
     }
 }
