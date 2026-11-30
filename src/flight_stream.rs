@@ -2,7 +2,7 @@
 //! Arrow Flight, while it is computed.
 //!
 //! - **Sender** (`send_stream`, called by `ResultStreamExec` in every task): opens one `do_put`
-//!   to the client's endpoint per partition and sends the partition's batches as Arrow IPC
+//!   to the client's endpoint per partition of a task and sends its batches as Arrow IPC
 //!   without compression. The batches pass through a channel of `STREAM_CHANNEL_CAPACITY`
 //!   batches, and HTTP/2 flow control holds the task back when the receiver does not keep up,
 //!   so the result is never buffered whole. A complete stream ends with an empty message that
@@ -13,10 +13,17 @@
 //!   The receiver answers a `do_put` only after the whole stream is consumed, so a task ends
 //!   after its batches are counted.
 //!
-//! The descriptor of a stream is the path `[token as 16 hex digits, partition, partitions]`.
-//! The receiver rejects a stream with another token (a stream of another run) and a second
-//! stream for a partition (a task retried after a partial send), and `finish` then fails: rows
-//! are never lost or counted twice in silence.
+//! The descriptor of a stream is the path `[token as 16 hex digits, stream id]`. The stream id is
+//! the Ballista task attempt and the partition within the task's plan (`ResultStreamExec`): a
+//! task receives its plan restricted to its own partitions, so the partition alone does not
+//! identify the stream, and only the shuffle writer above knows the stage-wide partition.
+//!
+//! The receiver rejects a stream with another token (a stream of another run), a second stream
+//! with the same id, and a stream that ends without its end marker; `finish` then fails. A task
+//! that Ballista retries sends its partition again under a new id: if the first attempt had
+//! sent rows, its stream is incomplete (rejected), or complete, and then the received rows
+//! exceed the rows the tasks report, which `finish` also rejects. Rows are never lost or
+//! counted twice in silence.
 
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
@@ -76,8 +83,8 @@ pub struct ReceivedSummary {
 
 #[derive(Default)]
 struct State {
-    partitions: Option<usize>,
-    seen: HashSet<usize>,
+    /// The ids of the admitted streams.
+    seen: HashSet<String>,
     rows: u64,
     sum: u64,
     streams: usize,
@@ -106,62 +113,41 @@ impl Shared {
         Status::new(code, message)
     }
 
-    /// Checks the descriptor of a new stream and registers its partition.
-    fn admit(&self, descriptor: Option<&FlightDescriptor>) -> std::result::Result<usize, Status> {
+    /// Checks the descriptor of a new stream and registers its id.
+    fn admit(&self, descriptor: Option<&FlightDescriptor>) -> std::result::Result<String, Status> {
         let path = descriptor.map(|d| d.path.as_slice()).unwrap_or_default();
-        let [token, partition, partitions] = path else {
+        let [token, stream] = path else {
             return Err(self.reject(
                 Code::InvalidArgument,
-                format!("a stream without the descriptor [token, partition, partitions]: {path:?}"),
+                format!("a stream without the descriptor [token, stream id]: {path:?}"),
             ));
         };
         if u64::from_str_radix(token, 16).ok() != Some(self.token) {
             return Err(self.reject(Code::PermissionDenied, format!("foreign token {token}")));
         }
-        let (partition, partitions) = match (partition.parse::<usize>(), partitions.parse::<usize>()) {
-            (Ok(p), Ok(n)) if p < n => (p, n),
-            _ => {
-                return Err(self.reject(
-                    Code::InvalidArgument,
-                    format!("invalid partition {partition} of {partitions}"),
-                ));
-            }
-        };
         let mut state = self.state();
-        let error = match state.partitions {
-            Some(n) if n != partitions => Some((
-                Code::InvalidArgument,
-                format!("stream for partition {partition} of {partitions}, earlier streams of {n}"),
-            )),
-            _ if state.seen.contains(&partition) => Some((
-                Code::AlreadyExists,
-                format!("duplicate stream for partition {partition} (a task sent its result twice)"),
-            )),
-            _ => None,
-        };
-        if let Some((code, message)) = error {
+        if !state.seen.insert(stream.clone()) {
+            let message = format!("duplicate stream {stream} (a stream id is sent once)");
             state.errors.push(message.clone());
-            return Err(Status::new(code, message));
+            return Err(Status::new(Code::AlreadyExists, message));
         }
-        state.partitions = Some(partitions);
-        state.seen.insert(partition);
         drop(state);
         self.open.send_modify(|n| *n += 1);
-        Ok(partition)
+        Ok(stream.clone())
     }
 }
 
 /// An admitted stream: closes it on drop, and records it as interrupted unless it completed.
 struct OpenStream {
     shared: Arc<Shared>,
-    partition: usize,
+    stream: String,
     done: bool,
 }
 
 impl Drop for OpenStream {
     fn drop(&mut self) {
         if !self.done {
-            self.shared.state().errors.push(format!("stream for partition {} was interrupted", self.partition));
+            self.shared.state().errors.push(format!("stream {} was interrupted", self.stream));
         }
         self.shared.open.send_modify(|n| *n -= 1);
     }
@@ -201,8 +187,8 @@ impl FlightService for ReceiverService {
         let Some(first) = input.message().await? else {
             return Err(shared.reject(Code::InvalidArgument, "an empty stream".into()));
         };
-        let partition = shared.admit(first.flight_descriptor.as_ref())?;
-        let mut open = OpenStream { shared: Arc::clone(shared), partition, done: false };
+        let stream = shared.admit(first.flight_descriptor.as_ref())?;
+        let mut open = OpenStream { shared: Arc::clone(shared), stream: stream.clone(), done: false };
         // The end marker is not an IPC message: it is taken out before decoding.
         let ended = Arc::new(AtomicBool::new(false));
         let marker = Arc::clone(&ended);
@@ -223,7 +209,7 @@ impl FlightService for ReceiverService {
         let failure = loop {
             match batches.next().await {
                 None => break None,
-                Some(Err(e)) => break Some(format!("stream for partition {partition} failed: {e}")),
+                Some(Err(e)) => break Some(format!("stream {stream} failed: {e}")),
                 Some(Ok(batch)) => {
                     let now = Instant::now();
                     first_batch.get_or_insert(now);
@@ -231,7 +217,7 @@ impl FlightService for ReceiverService {
                     rows += batch.num_rows() as u64;
                     if let Some(checksum) = checksum.as_mut() {
                         if let Err(e) = checksum.update(&batch) {
-                            break Some(format!("stream for partition {partition}: {e}"));
+                            break Some(format!("stream {stream}: {e}"));
                         }
                     }
                 }
@@ -239,7 +225,7 @@ impl FlightService for ReceiverService {
         };
         let failure = failure.or_else(|| {
             (!ended.load(Ordering::Acquire)).then(|| {
-                format!("stream for partition {partition} ended without its end marker (the sender failed)")
+                format!("stream {stream} ended without its end marker (the sender failed)")
             })
         });
         open.done = true;
@@ -253,7 +239,7 @@ impl FlightService for ReceiverService {
         state.first_batch = state.first_batch.into_iter().chain(first_batch).min();
         state.last_batch = state.last_batch.into_iter().chain(last_batch).max();
         drop(state);
-        // `open` drops here, after the partition is merged: `finish` never sees it half-counted.
+        // `open` drops here, after the stream is merged: `finish` never sees it half-counted.
         drop(open);
         Ok(Response::new(stream::empty().boxed()))
     }
@@ -382,7 +368,11 @@ impl StreamReceiver {
             return fail(state.errors.join("; "));
         }
         if state.rows != expected_rows {
-            return fail(format!("received {} rows, the tasks reported {expected_rows}", state.rows));
+            return fail(format!(
+                "received {} rows, the tasks reported {expected_rows} (a stream is missing, or a \
+                 retried task sent its rows twice)",
+                state.rows
+            ));
         }
         Ok(ReceivedSummary {
             rows: state.rows,
@@ -439,18 +429,18 @@ fn end_marker() -> FlightData {
     FlightData { app_metadata: STREAM_END_MARKER.to_vec().into(), ..Default::default() }
 }
 
-/// Sends one partition of the result to the receiver at `endpoint` and returns the number of
-/// rows sent. Returns after the receiver has consumed the whole stream.
+/// Sends one stream of the result to the receiver at `endpoint` and returns the number of rows
+/// sent. Returns after the receiver has consumed the whole stream. `stream`: the id of the stream,
+/// unique within the run (see the module documentation).
 pub async fn send_stream(
     endpoint: &StreamEndpoint,
-    partition: usize,
-    partitions: usize,
+    stream: &str,
     schema: SchemaRef,
     batches: impl Stream<Item = Result<RecordBatch>> + Send + 'static,
 ) -> Result<u64> {
     let fail = |what: String| {
         DataFusionError::Execution(format!(
-            "stream to {} (partition {partition} of {partitions}): {what}",
+            "stream to {} ({stream}): {what}",
             endpoint.url
         ))
     };
@@ -471,8 +461,7 @@ pub async fn send_stream(
 
     let descriptor = FlightDescriptor::new_path(vec![
         format!("{:016x}", endpoint.token),
-        partition.to_string(),
-        partitions.to_string(),
+        stream.to_string(),
     ]);
     let (tx, rx) = mpsc::channel::<RecordBatch>(STREAM_CHANNEL_CAPACITY);
     let complete = Arc::new(AtomicBool::new(false));
@@ -588,7 +577,7 @@ mod tests {
         assert_eq!(endpoint.token, TOKEN);
         let sends = (0..3).map(|p| {
             let endpoint = endpoint.clone();
-            async move { send_stream(&endpoint, p, 3, schema(), batches(&[10 * p as i64, 10 * p as i64 + 1])).await }
+            async move { send_stream(&endpoint, &format!("t{p}/0"), schema(), batches(&[10 * p as i64, 10 * p as i64 + 1])).await }
         });
         for sent in futures::future::join_all(sends).await {
             assert_eq!(sent.unwrap(), 2 * N as u64);
@@ -608,8 +597,8 @@ mod tests {
         for seed in [1, 2, 3] {
             expected.update(&batch(seed)).unwrap();
         }
-        send_stream(&endpoint, 0, 2, schema(), batches(&[1, 2])).await.unwrap();
-        send_stream(&endpoint, 1, 2, schema(), batches(&[3])).await.unwrap();
+        send_stream(&endpoint, "t0/0", schema(), batches(&[1, 2])).await.unwrap();
+        send_stream(&endpoint, "t1/0", schema(), batches(&[3])).await.unwrap();
         let summary = receiver.finish(3 * N as u64).await.unwrap();
         let checksum = summary.checksum.unwrap();
         assert_eq!(checksum.hex(), expected.hex());
@@ -619,7 +608,7 @@ mod tests {
     #[tokio::test]
     async fn receiver_accepts_an_empty_stream() {
         let receiver = StreamReceiver::start(DistOp::Overlap, ReceiveMode::Checksum, TOKEN).await.unwrap();
-        let sent = send_stream(&receiver.endpoint(), 0, 1, schema(), batches(&[])).await.unwrap();
+        let sent = send_stream(&receiver.endpoint(), "t0/0", schema(), batches(&[])).await.unwrap();
         assert_eq!(sent, 0);
         let summary = receiver.finish(0).await.unwrap();
         assert_eq!(summary.rows, 0);
@@ -631,25 +620,37 @@ mod tests {
     async fn receiver_rejects_a_foreign_token() {
         let receiver = StreamReceiver::start(DistOp::Overlap, ReceiveMode::Count, TOKEN).await.unwrap();
         let foreign = with_token(&receiver.endpoint(), TOKEN + 1);
-        assert!(send_stream(&foreign, 0, 1, schema(), batches(&[1])).await.is_err());
+        assert!(send_stream(&foreign, "t0/0", schema(), batches(&[1])).await.is_err());
         let err = receiver.finish(0).await.unwrap_err().to_string();
         assert!(err.contains("foreign token"), "{err}");
     }
 
     #[tokio::test]
-    async fn receiver_rejects_a_second_stream_for_a_partition() {
+    async fn receiver_rejects_a_second_stream_with_the_same_id() {
         let receiver = StreamReceiver::start(DistOp::Overlap, ReceiveMode::Count, TOKEN).await.unwrap();
         let endpoint = receiver.endpoint();
-        send_stream(&endpoint, 0, 2, schema(), batches(&[1])).await.unwrap();
-        assert!(send_stream(&endpoint, 0, 2, schema(), batches(&[1])).await.is_err());
+        send_stream(&endpoint, "t0/0", schema(), batches(&[1])).await.unwrap();
+        assert!(send_stream(&endpoint, "t0/0", schema(), batches(&[1])).await.is_err());
         let err = receiver.finish(N as u64).await.unwrap_err().to_string();
-        assert!(err.contains("duplicate stream for partition 0"), "{err}");
+        assert!(err.contains("duplicate stream t0/0"), "{err}");
+    }
+
+    /// A retried task sends its partition again under a new task id: the received rows exceed
+    /// the rows the (successful) tasks report.
+    #[tokio::test]
+    async fn rows_sent_twice_by_a_retried_task_fail_the_row_check() {
+        let receiver = StreamReceiver::start(DistOp::Overlap, ReceiveMode::Count, TOKEN).await.unwrap();
+        let endpoint = receiver.endpoint();
+        send_stream(&endpoint, "TID job/0.0/1.0/0", schema(), batches(&[1])).await.unwrap();
+        send_stream(&endpoint, "TID job/0.0/2.1/0", schema(), batches(&[1])).await.unwrap();
+        let err = receiver.finish(N as u64).await.unwrap_err().to_string();
+        assert!(err.contains("rows"), "{err}");
     }
 
     #[tokio::test]
     async fn finish_reports_a_row_mismatch() {
         let receiver = StreamReceiver::start(DistOp::Overlap, ReceiveMode::Count, TOKEN).await.unwrap();
-        send_stream(&receiver.endpoint(), 0, 1, schema(), batches(&[1])).await.unwrap();
+        send_stream(&receiver.endpoint(), "t0/0", schema(), batches(&[1])).await.unwrap();
         let err = receiver.finish(N as u64 + 1).await.unwrap_err().to_string();
         assert!(err.contains("rows"), "{err}");
     }
@@ -664,11 +665,11 @@ mod tests {
                 Err(DataFusionError::Execution("kernel failed".into()))
             }))
             .chain(stream::once(async { Ok(batch(2)) }));
-        let err = send_stream(&receiver.endpoint(), 0, 1, schema(), input).await.unwrap_err();
+        let err = send_stream(&receiver.endpoint(), "t0/0", schema(), input).await.unwrap_err();
         assert!(err.to_string().contains("kernel failed"), "{err}");
         // The batch sent before the error is not counted as a complete partition.
         let err = receiver.finish(N as u64).await.unwrap_err().to_string();
-        assert!(err.contains("partition 0"), "{err}");
+        assert!(err.contains("stream t0/0"), "{err}");
     }
 
     #[tokio::test]
@@ -676,7 +677,7 @@ mod tests {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let endpoint = StreamEndpoint { url: format!("grpc://127.0.0.1:{port}"), token: TOKEN };
         let started = Instant::now();
-        let result = send_stream(&endpoint, 0, 1, schema(), batches(&[1])).await;
+        let result = send_stream(&endpoint, "t0/0", schema(), batches(&[1])).await;
         assert!(result.is_err());
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     }

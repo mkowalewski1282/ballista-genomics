@@ -186,17 +186,19 @@ impl ExecutionPlan for ResultStreamExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let outgoing = Outgoing {
-            input: self.input.execute(partition, context)?,
+            input: self.input.execute(partition, Arc::clone(&context))?,
             renamed: self.renamed.clone(),
             output_rows: MetricBuilder::new(&self.metrics).output_rows(partition),
             bytes_sent: MetricBuilder::new(&self.metrics).counter("bytes_sent", partition),
             send_time: MetricBuilder::new(&self.metrics).subset_time("send_time", partition),
             handed_over: None,
         };
-        let partitions = self.properties().partitioning.partition_count();
+        // The task attempt (`TID job/stage.attempt/task.attempt` in Ballista) and the partition
+        // within the task's plan: the task's plan holds only its own partitions.
+        let stream = format!("{}/{partition}", context.task_id().unwrap_or_else(|| "local".into()));
         let (endpoint, schema) = (self.endpoint.clone(), Arc::clone(self.renamed.schema()));
         let row = async move {
-            let rows = send_stream(&endpoint, partition, partitions, schema, outgoing).await?;
+            let rows = send_stream(&endpoint, &stream, schema, outgoing).await?;
             let rows: ArrayRef = Arc::new(UInt64Array::from(vec![rows]));
             let checksum: ArrayRef = Arc::new(UInt64Array::from(vec![None::<u64>]));
             Ok(RecordBatch::try_new(result_mode_schema(), vec![rows, checksum])?)
