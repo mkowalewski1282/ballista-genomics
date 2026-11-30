@@ -50,6 +50,7 @@ pub fn mix64(mut z: u64) -> u64 {
 }
 
 /// A checksum computed incrementally over successive batches of the result.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checksum {
     op: DistOp,
     sum: u64,
