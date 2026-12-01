@@ -721,12 +721,13 @@ mod tests {
     /// with hyper's default HTTP/2 settings and with `ReceiverWindows::TUNED`. Batches of 8192
     /// rows like an overlap result (two Utf8 contigs, four Int64 coordinates). Run in release:
     /// `cargo test --release --lib stream_throughput -- --ignored --nocapture`;
-    /// `STREAM_BENCH_MB` = megabytes per run (default 4000); `STREAM_BENCH_URL` = an external
+    /// `STREAM_BENCH_MB` = megabytes per run (default 4000); `STREAM_BENCH_ROWS` = rows per batch
+    /// (default 8192); `STREAM_BENCH_URL` = an external
     /// receiver (`grpc://host:port`) instead of the built-in one, e.g. a pyarrow Flight server.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "throughput diagnostics, run in release"]
     async fn stream_throughput() {
-        let rows = 8192usize;
+        let rows: usize = std::env::var("STREAM_BENCH_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(8192);
         let chrom = |k: usize| {
             Arc::new(StringArray::from_iter_values((0..rows).map(|i| format!("chr{}", (i * 7 + k) % 22 + 1)))) as ArrayRef
         };

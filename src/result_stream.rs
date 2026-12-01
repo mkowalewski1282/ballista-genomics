@@ -3,8 +3,8 @@
 //! `ResultStreamExec` sits where `ResultSinkExec` sits in result mode A: at the top of the last
 //! stage. Each of its partitions renames the batches of the operation's result to the
 //! normalized schema (a new schema over the same arrays, no data copied; for nearest the sides
-//! are swapped as in `scenario.rs`), compacts their view columns (`compact_views`), sends them
-//! over Arrow Flight to the client's receiver
+//! are swapped as in `scenario.rs`), turns view columns into offsets and bytes
+//! (`to_wire_types`), sends the batches over Arrow Flight to the client's receiver
 //! (`flight_stream::send_stream`), and emits ONE row `{rows, checksum = null}` once the
 //! receiver has consumed the whole partition. The client compares the sum of `rows` with the
 //! rows it received.
@@ -20,8 +20,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use datafusion::arrow::array::{ArrayRef, AsArray, UInt64Array};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::array::{ArrayRef, UInt64Array};
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result};
@@ -103,14 +104,16 @@ impl DisplayAs for ResultStreamExec {
     }
 }
 
-/// View columns (`Utf8View`, `BinaryView`) keep every data buffer of the arrays they were built
-/// from: `take` in the kernels, `concat_batches` of the indexed input and the Parquet reader
-/// share whole buffers between batches. Arrow IPC sends all of them with every batch, and the
-/// Flight encoder, which sizes messages by the arrays' memory, cuts such a batch into slices of a
-/// few rows, each carrying the buffers again. `gc` copies the views and the bytes they refer to
-/// into fresh buffers; strings of up to 12 bytes - contig names - live in the views themselves,
-/// so no data buffer is left.
-fn compact_views(batch: RecordBatch) -> Result<RecordBatch> {
+/// View columns (`Utf8View`, `BinaryView`) are sent as `Utf8` / `Binary`: offsets and bytes.
+/// A view column keeps every data buffer of the arrays it was built from (`take` in the kernels,
+/// `concat_batches` of the indexed input and the Parquet reader share whole buffers between
+/// batches), and Arrow IPC would send all of them with every batch (1078 instead of 48 bytes per
+/// row of overlap fBrain-DS14718 × exons). Without the buffers a view still takes 16 bytes per
+/// value; a contig name takes 4 bytes of offset and its own few bytes: overlap sends 33 instead
+/// of 48 bytes per row, and both receivers decode offsets more cheaply than views (overlap 7-8 at
+/// P = 8: 14.75 -> 10.18 GB on the wire, 29.5 -> 23.5 s with the Rust receiver, 26 -> 21 s with
+/// the Python one).
+fn to_wire_types(batch: RecordBatch) -> Result<RecordBatch> {
     let is_view = |c: &ArrayRef| matches!(c.data_type(), DataType::Utf8View | DataType::BinaryView);
     if !batch.columns().iter().any(is_view) {
         return Ok(batch);
@@ -119,12 +122,22 @@ fn compact_views(batch: RecordBatch) -> Result<RecordBatch> {
         .columns()
         .iter()
         .map(|c| match c.data_type() {
-            DataType::Utf8View => Arc::new(c.as_string_view().gc()) as ArrayRef,
-            DataType::BinaryView => Arc::new(c.as_binary_view().gc()) as ArrayRef,
-            _ => Arc::clone(c),
+            DataType::Utf8View => cast(c, &DataType::Utf8),
+            DataType::BinaryView => cast(c, &DataType::Binary),
+            _ => Ok(Arc::clone(c)),
         })
-        .collect();
-    Ok(RecordBatch::try_new(batch.schema(), columns)?)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(RecordBatch::try_new(wire_schema(&batch.schema()), columns)?)
+}
+
+/// The schema of the batches on the wire: view types replaced as in `to_wire_types`.
+fn wire_schema(schema: &Schema) -> SchemaRef {
+    let field = |f: &Field| match f.data_type() {
+        DataType::Utf8View => f.clone().with_data_type(DataType::Utf8),
+        DataType::BinaryView => f.clone().with_data_type(DataType::Binary),
+        _ => f.clone(),
+    };
+    Arc::new(Schema::new(schema.fields().iter().map(|f| field(f)).collect::<Vec<_>>()))
 }
 
 /// The renamed batches of one partition, with the metrics of the sender.
@@ -150,7 +163,7 @@ impl Stream for Outgoing {
             Poll::Ready(next) => next,
         };
         Poll::Ready(next.map(|batch| {
-            let batch = compact_views(self.renamed.apply(&batch?)?)?;
+            let batch = to_wire_types(self.renamed.apply(&batch?)?)?;
             self.output_rows.add(batch.num_rows());
             self.bytes_sent.add(batch.get_array_memory_size());
             self.handed_over = Some(Instant::now());
@@ -222,7 +235,7 @@ impl ExecutionPlan for ResultStreamExec {
         // The task attempt (`TID job/stage.attempt/task.attempt` in Ballista) and the partition
         // within the task's plan: the task's plan holds only its own partitions.
         let stream = format!("{}/{partition}", context.task_id().unwrap_or_else(|| "local".into()));
-        let (endpoint, schema) = (self.endpoint.clone(), Arc::clone(self.renamed.schema()));
+        let (endpoint, schema) = (self.endpoint.clone(), wire_schema(self.renamed.schema()));
         let row = async move {
             let rows = send_stream(&endpoint, &stream, schema, outgoing).await?;
             let rows: ArrayRef = Arc::new(UInt64Array::from(vec![rows]));
@@ -333,6 +346,47 @@ mod tests {
         let sink = Arc::new(ResultSinkExec::try_new(input, DistOp::Overlap, ResultMode::Checksum, columns).unwrap());
         let (sum, _) = column_sum(&collect(sink, ctx.task_ctx()).await.unwrap(), 1);
         assert_eq!(summary.checksum.unwrap().hex(), Checksum::from_parts(DistOp::Overlap, INPUT_ROWS, sum).hex());
+    }
+
+    /// Short strings (contig names) travel as offsets and bytes, about 8 bytes per value,
+    /// not as 16-byte views: a third fewer bytes for overlap, and cheaper for both receivers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn short_view_strings_are_sent_as_offsets_and_bytes() {
+        use datafusion::arrow::array::StringViewArray;
+        let rows = 10_000;
+        let contig = StringViewArray::from_iter_values((0..rows).map(|i| format!("chr{}", i % 22 + 1)));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("contig", DataType::Utf8View, false),
+            Field::new("pos_start", DataType::Int32, false),
+            Field::new("pos_end", DataType::Int32, false),
+        ]));
+        let ints = || Arc::new(Int32Array::from_iter_values(0..rows as i32)) as ArrayRef;
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(contig), ints(), ints()]).unwrap();
+        let normalized = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("chrom", DataType::Utf8View, false),
+                Field::new("start", DataType::Int32, false),
+                Field::new("end", DataType::Int32, false),
+            ])),
+            batch.columns().to_vec(),
+        )
+        .unwrap();
+        let mut expected = Checksum::new(DistOp::Subtract);
+        expected.update(&normalized).unwrap();
+        let input =
+            DataSourceExec::from_data_source(MemorySourceConfig::try_new(&[vec![batch]], schema, None).unwrap());
+        let receiver = StreamReceiver::start(DistOp::Subtract, ReceiveMode::Checksum, 7).await.unwrap();
+        let node = Arc::new(
+            ResultStreamExec::try_new(input, DistOp::Subtract, normalized_columns(DistOp::Subtract, &cols()), receiver.endpoint())
+                .unwrap(),
+        );
+        collect(Arc::clone(&node) as Arc<dyn ExecutionPlan>, SessionContext::new().task_ctx()).await.unwrap();
+        let summary = receiver.finish(rows as u64).await.unwrap();
+        assert_eq!(summary.checksum.unwrap().hex(), expected.hex());
+        let bytes_sent = node.metrics().unwrap().sum_by_name("bytes_sent").unwrap().as_usize();
+        // Arrow memory size (with buffer capacity): about 25 bytes per row as offsets and bytes,
+        // 48 as views.
+        assert!(bytes_sent < 32 * rows, "{bytes_sent} bytes sent for {rows} rows");
     }
 
     /// A view column taken from a larger array keeps its data buffers (here 1 MiB of a long
