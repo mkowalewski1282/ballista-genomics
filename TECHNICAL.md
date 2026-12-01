@@ -28,7 +28,8 @@ Contents:
 10. [Building](#10-building)
 11. [Reproducing the plans](#11-reproducing-the-plans)
 12. [Index once](#index-once)
-13. [Copy audit](#copy-audit)
+13. [Result delivery (mode stream)](#result-delivery-mode-stream)
+14. [Copy audit](#copy-audit)
 
 ## 1. Processes and session state
 
@@ -88,7 +89,9 @@ Module map:
 | `indexed_probe` | `IndexedProbeExec`: an indexed operation in one stage, the index built once |
 | `index_file`, `index_lock`, `index_registry` | the index file (mapped, no copy), the build-once lock protocol, the per-process registry |
 | `row_range` | `RowRangeParquetSource`, `row_range_scan`: the probe input in P equal parts of rows |
-| `result_sink` | `ResultSinkExec`: result mode A |
+| `result_sink` | `ResultSinkExec`: result mode A; `NormalizedColumns`, `RenamedColumns` |
+| `result_stream` | `ResultStreamExec`: result mode stream |
+| `flight_stream` | `send_stream`, `StreamReceiver`: the Flight transport of mode stream |
 | `two_phase_merge` | `PartialMergeExec`, `FinalMergeExec`: merge in two phases |
 | `streaming_subtract` | subtract as a stream of df1 over the index of df2 |
 | `logical_codec` | `BioDistLogicalCodec` |
@@ -233,7 +236,9 @@ With the adaptive planner on, the scheduler plans a job in `TaskManager::submit_
    planned by the vendored provider ([section 6.1](#61-overlap), sections 6.3-6.5); merge:
    `PartialMergeExec` over the input in P equal row ranges, then `SortPreservingMergeExec` and
    `FinalMergeExec` ([section 6.2](#62-merge));
-2. in result mode A, `ResultSinkExec` on top (one row `{rows, checksum}` per partition).
+2. in result mode A, `ResultSinkExec` on top (one row `{rows, checksum}` per partition); in mode
+   stream, `ResultStreamExec` (the result sent to the client, one row `{rows, checksum = null}`
+   per partition, [Result delivery](#result-delivery-mode-stream)).
 
 The scheduler session's physical optimizer then enforces the input distributions the nodes
 declare (in DataFusion 55.2 the `EnsureRequirements` rule). None of the nodes in these plans
@@ -617,10 +622,100 @@ query removes its directory when the query ends (`dist_udtf::remove_issued_index
 and mapping the file) and adds to the node's metrics `index_builds`, `index_loads`, `index_rows`
 and `index_build_time`, visible in `EXPLAIN ANALYZE`.
 
+## Result delivery (mode stream)
+
+In mode `full` the last stage ends in Ballista's `ShuffleWriterExec`: the result is written to
+Arrow IPC files on the executors' disks, and the client fetches the partitions one after another
+over Flight `do_get` (LZ4, [section 7](#7-ballista-55-configuration)) once the job is
+`Successful`. Mode A (`ResultSinkExec`) does not deliver the rows at all. Mode `stream`
+(`bench_client --result-mode stream-count|stream-checksum`) delivers every row to the client
+while it is computed, with Ballista unchanged:
+
+```text
+kernel → ResultStreamExec (rename, no copy; view columns as offsets and bytes) → channel (2 batches) → Flight do_put (IPC, no compression)
+       → receiver: count (stream-count) or count + checksum (stream-checksum), batch dropped
+ResultStreamExec → {rows, checksum = null} → ShuffleWriterExec → client (P summary rows)
+```
+
+- **Endpoint and token.** The client starts the receiver (or is given one, `--stream-to URL
+  --stream-token HEX`) and puts its address and a 64-bit token (from the time, the process id and a counter, unique per
+  run) into the query options
+  (`DistOptions.stream_endpoint`, `src/dist_options.rs`). They travel with the query to the
+  scheduler and every executor, and `ResultStreamExec` carries them through the physical codec
+  (`src/bio_phys_codec.rs`, tag 10). Mode `stream` without an endpoint is a plan error.
+- **One stream per partition of a task** (`src/result_stream.rs`). Each partition of
+  `ResultStreamExec` opens one `do_put` with the descriptor path `[token as 16 hex digits,
+  stream id]`. Ballista hands every task a plan restricted to its own partitions (the task sees
+  partition 0 of 1 with `MAX_PARTITIONS_PER_TASK = 1`), and only the shuffle writer above knows
+  the stage-wide partition; the stream id is therefore the task attempt from the task context
+  (`TID job/stage.attempt/task.attempt`) and the partition within the task's plan. A task
+  returns its summary row only after the receiver has answered the `do_put`, which it does after
+  consuming the whole stream: when the query ends, every row is counted.
+- **End marker.** A complete stream ends with a message that carries only
+  `STREAM_END_MARKER` in its `app_metadata` (`src/flight_stream.rs:66`). A stream that ends
+  without it - the operation failed, the task was cancelled - is not a complete partition.
+- **No silent loss or duplication.** The receiver rejects a stream with a foreign token (a stream
+  of another run), a second stream with the same id, and a stream without its end marker, and
+  `finish` fails with the reason. Then it compares the rows it received with the sum of the rows
+  the tasks report: a missing stream, or a task that Ballista retried after its first attempt
+  had sent its rows (the retry sends them again under a new id), makes them differ, and the run
+  fails.
+- **Bounded memory.** Per stream, the sender holds one batch taken from the operation, at most
+  `STREAM_CHANNEL_CAPACITY` (2) batches in the channel, the messages of one batch in the encoder
+  (it splits batches into messages of about 2 MiB), one encoded message in tonic and at most the
+  receiver's HTTP/2 window in flight; flow control holds the task back when the receiver does
+  not keep up. The receiver holds its window, one message in tonic's buffer and one decoded
+  batch, dropped after counting. Neither side buffers the result.
+- **HTTP/2 windows of the built-in receiver** (`ReceiverWindows::TUNED`,
+  `src/flight_stream.rs`): 8 MiB per stream and per connection (every stream has its own
+  connection) and 1 MiB frames. With hyper's server defaults (1 MiB windows, 16 KiB frames) a
+  sender stalls after 1 MiB while the receiver decodes a message of about 2 MiB, because tonic
+  reads the body only when it needs the next message. The window also bounds what the receiver
+  holds per stream. `stream_throughput` (an ignored unit test in `src/flight_stream.rs`, run in
+  release) compares both settings; on the development laptop (8 GB of overlap-like batches,
+  senders and receiver in one process) the tuned settings raised P = 1 from 0.7 to 0.9 GB/s and
+  left P = 4 and 8 at about 0.7 GB/s. `STREAM_BENCH_URL` points the same senders at an external
+  receiver: into a pyarrow Flight server pinned to two CPUs they reached 0.8 GB/s at P = 1 and
+  1.0 GB/s at P = 4 and 8.
+- **Where the time goes** (overlap 7-8 on the development laptop, release binaries, the cluster
+  of the benchmark; diagnostics, not the series): delivering the 307 M rows (10.18 GB on the
+  wire) costs the executors about 1.9 s of CPU per GB at P = 1 (stack samples: IPC encoding,
+  prost's copy into tonic's buffer, the cast of view columns, socket writes) and the client's
+  receiver about 3.5 s of CPU per GB, a third of it in the kernel's TCP receive. On the two CPUs
+  of the system core either receiver - Rust or pyarrow - takes about 0.6-0.7 GB/s. At P = 8 the
+  machine is saturated: result mode A alone uses 4.5 times the CPU time of P = 1 (SMT siblings,
+  memory bandwidth), and the stream's share grows in the same proportion. Allocator settings
+  (glibc mmap and trim thresholds) and more CPUs for the receiver changed nothing measurable.
+- **Time limits.** A sender that cannot connect within `STREAM_CONNECT_TIMEOUT` (5 s) fails its
+  task; a broken connection fails the task at once, and so the query. After the query the
+  receiver waits at most `STREAM_FINISH_TIMEOUT` (30 s) for streams that are still open, then
+  fails.
+- **Merge.** The last stage of merge (`FinalMergeExec`) has one partition: one stream.
+- **Receivers.** The built-in receiver (`StreamReceiver`, a tonic Flight server on
+  `127.0.0.1:0`, only `do_put`) runs inside `bench_client`, on the client's CPUs. An external
+  receiver - the Python runner of the benchmark - follows the same protocol;
+  `tests/support/flight_receivers.py` is a minimal one.
+- **Timing.** With the built-in receiver `t_total_s` runs from sending the query to the later of
+  the query's end and the last received batch, and `phases.first_batch_s` and
+  `phases.last_batch_s` are the first and the last received batch. The query ends after its
+  last stream (the client polls Ballista's job status, then fetches the summary rows), so
+  `t_total_s - phases.last_batch_s` is what completing the query adds. With an external receiver `bench_client` reports the query's time and the wall-clock
+  instants `extra.t_submit_unix` and `extra.t_done_unix`, from which the receiver measures to its
+  own last batch.
+- **Metrics** of `ResultStreamExec` in `EXPLAIN ANALYZE`: `output_rows` (the rows sent; the node
+  itself emits one summary row per partition), `bytes_sent` (the Arrow memory size of the batches
+  sent, `get_array_memory_size`: buffers shared by several batches are counted with each; not
+  the bytes on the wire) and `send_time` (the time between handing a batch to the sender and
+  asking the operation for the next one: waiting for room in the channel, i.e. for the
+  receiver).
+- **Shutdown.** `finish` stops the receiver's accept loop gracefully (at most 5 s, then it is
+  aborted); dropping a `StreamReceiver` aborts it. Connections tonic has already accepted run
+  in tasks of their own until their streams end; `bench_client` exits right after `finish`.
+
 ## Copy audit
 
 Every hop of the data from the input files to the result, for the nodes of this crate
-(`ResultSinkExec`, `IndexedProbeExec`, `PartialMergeExec`, `FinalMergeExec`) and the kernels
+(`ResultSinkExec`, `ResultStreamExec`, `IndexedProbeExec`, `PartialMergeExec`, `FinalMergeExec`) and the kernels
 they run. "No" means the batches or buffers are passed by reference (`Arc`) or borrowed from a
 mapping; "yes" names the copy and why it is needed. Paths under `vendor/` are abbreviated:
 `ranges/` = `vendor/datafusion-bio-function-ranges/src/`.
@@ -645,7 +740,12 @@ mapping; "yes" names the copy and why it is needed. Paths under `vendor/` are ab
 | merge phase 1: part → merged intervals (`PartialMergeExec`) | `src/two_phase_merge.rs:187`, `ranges/grouped_stream.rs:94` | yes | the kernel collects the part's coordinates per chromosome and sorts them; the merged intervals are new rows |
 | merge: partial results → phase 2 | `src/two_phase_merge.rs:68` | yes (shuffle) | the partial results cross tasks: shuffle file (Arrow IPC, uncompressed) and `SortPreservingMergeExec`; the only data merge exchanges |
 | merge phase 2: glue (`FinalMergeExec`) | `src/two_phase_merge.rs:261` | yes | the glued intervals are new rows (merge's result) |
-| result → sink (`ResultSinkExec`, mode A) | `src/result_sink.rs:105`, `:234` | no (mode `count`); yes (mode `checksum`) | key columns selected by `Arc`; in mode `count` only their lengths are read. Mode `checksum` turns every key column into per-row codes (`src/checksum.rs:65`; chromosomes cast to Utf8 at `:112`, coordinates to `Int64` at `:126`), new vectors per batch |
+| result → sink (`ResultSinkExec`, mode A) | `src/result_sink.rs:111`, `:251` | no (mode `count`); yes (mode `checksum`) | key columns selected by `Arc`; in mode `count` only their lengths are read. Mode `checksum` turns every key column into per-row codes (`src/checksum.rs:65`; chromosomes cast to Utf8 at `:112`, coordinates to `Int64` at `:126`), new vectors per batch |
 | sink → client (mode A) | Ballista shuffle writer, Flight `do_get` | yes (one row per task) | `{rows, checksum}` of each task: 16 bytes per task cross processes |
+| result → stream (`ResultStreamExec`, mode `stream`) | `src/result_stream.rs:153`, `src/result_sink.rs:111` | no | all columns renamed to the normalized schema by `Arc` (`RenamedColumns`); the batches are passed to the sender as they come |
+| view columns → sender (mode `stream`) | `src/result_stream.rs:116` (`to_wire_types`) | yes (`Utf8View`, `BinaryView` columns) | cast to `Utf8` / `Binary`: offsets and the bytes of every value are copied. A view column keeps every data buffer of the arrays it was taken from (`take`, `concat_batches`, Parquet pages), which Arrow IPC would send with every batch (1078 instead of 48 bytes per row of overlap fBrain-DS14718 × exons); without them a view still takes 16 bytes per value, a contig name as offset and bytes about 8. Overlap 7-8: 14.75 GB as views, 10.18 GB as offsets and bytes on the wire; the receivers get `Utf8` where the kernels produce `Utf8View` |
+| stream → socket (mode `stream`, sender) | `src/flight_stream.rs:507`, prost `encoding.rs:663` | yes (twice) | `FlightDataEncoder` writes the buffers of every batch into the body of a Flight message (Arrow IPC, uncompressed, split at about 2 MiB); prost then copies the message into tonic's send buffer, which hyper writes to the TCP socket. At most `STREAM_CHANNEL_CAPACITY` (2) batches wait between the operation and the encoder |
+| socket → receiver (mode `stream`, Rust receiver) | `src/flight_stream.rs:230`, tonic `codec/decode.rs:281`, arrow-flight `decode.rs:344` | yes (once or twice) | tonic copies the HTTP/2 frames of a message into its decode buffer; the message body is then wrapped as an Arrow buffer without a copy when it is 64-byte aligned, otherwise copied once more to align it; the batch is counted (or hashed, mode `stream-checksum`) and dropped |
+| sink → client (mode `stream`) | Ballista shuffle writer, Flight `do_get` | yes (one row per task) | as in mode A: `{rows, checksum = null}` of each task, after its stream is consumed |
 | result → client (mode `full`) | Ballista shuffle writer, Flight `do_get` | yes | every result row crosses processes (IPC file, then `do_get` with LZ4, [section 7](#7-ballista-55-configuration)) |
 | task plan → executor | `src/indexed_probe.rs` (`task_plan_is_small`) | no data | the plan carries paths, schemas, row ranges and the kernel template, about 7 KB ([section 5](#5-no-table-in-the-plan)) |

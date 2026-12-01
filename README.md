@@ -37,6 +37,10 @@ a plan shape for a cluster:
   task reduces its result to one row `{rows, checksum}` (`ResultSinkExec`), so the measured time
   covers the computation, not the transfer of the result to the client. Mode `full` returns the
   rows.
+- **Result mode stream** (`src/result_stream.rs`, `src/flight_stream.rs`, `bench_client
+  --result-mode stream-count|stream-checksum`): each task sends its result over Arrow Flight to a
+  receiver of the client while it is computed (`ResultStreamExec`, `do_put`, uncompressed, no
+  disk), so the measured time covers the computation and the delivery of every row.
 - **SQL table functions** `dist_overlap`, `dist_nearest`, `dist_coverage`, `dist_merge` and
   `dist_subtract` (`src/dist_udtf.rs`), registered in the client session, and
   **`DistBioProvider`** (`src/dist_provider.rs`), a `TableProvider` that keeps the query
@@ -487,9 +491,19 @@ BALLISTA_SCHEDULER_URL=df://localhost:50050 ./target/release/bench_client \
 
 Without `--cols` it expects the databio-8p column names (`contig,pos_start,pos_end`).
 `--explain-analyze FILE` writes the plan instead of measuring; `--version-info` prints the
-versions and the Ballista settings of the cluster configuration; `--result-mode count|checksum`
-reduces the result of every task to one row `{rows, checksum}` (result mode A; default `full`,
-the whole result to the client). Environment variables, read by the client and by
+versions and the Ballista settings of the cluster configuration; `--result-mode` chooses how the
+result reaches the client:
+
+| `--result-mode` | the result | `rows` / `checksum` in the report |
+|---|---|---|
+| `full` (default) | every row to the client (Ballista's shuffle files and `do_get`), held in memory | of the received rows |
+| `count`, `checksum` | result mode A: every task reduces its result to one row `{rows, checksum}` | sums of the tasks' rows; `checksum` `null` in `count` |
+| `stream-count`, `stream-checksum` | mode stream: every task sends its rows over Flight to a receiver while they are computed | of the received rows, checked against the tasks' rows; `checksum` `null` in `stream-count` |
+
+In mode stream the receiver is built into `bench_client`, unless `--stream-to grpc://HOST:PORT
+--stream-token HEX` names an external one (both or neither): then `rows` is the tasks' sum,
+`checksum` is `null`, and `extra.t_submit_unix` / `extra.t_done_unix` let the receiver time the
+delivery itself ([TECHNICAL.md](TECHNICAL.md#result-delivery-mode-stream)). Environment variables, read by the client and by
 `ballista_node` (the `BIO_INDEX_*` and `BIO_OVERLAP_INDEX_SIDE` options by the client only: they
 travel with the query):
 
@@ -522,7 +536,7 @@ uv run pytest -m "not real_data"
 | `test_ballista_overlap.py`, `test_ballista_distributed_ops.py` | the `ballista_genomics` and `dist_ops` binaries (standalone mode) against polars-bio, all five operations |
 | `test_ballista_distribution_evidence.py` | the plan shape of every operation (one stage over equal parts with the index built once, two-phase merge, no shuffle of the input), the index built once per query (`shared`) or per executor (`local`), that the Ballista settings of the cluster configuration match TECHNICAL.md, and that the copy audit there lists every execution node |
 | `test_index_once.py` | all five operations on `IndexedProbeExec` and the two-phase merge against polars-bio, both index modes and overlap sides, P = 2, 3, 4, empty indexed sides, two queries on one cluster |
-| `test_row_range_split.py`, `test_result_modes.py` | the equal row-range split of the inputs, and result mode A (`{rows, checksum}`) against mode `full` |
+| `test_row_range_split.py`, `test_result_modes.py` | the equal row-range split of the inputs, and result mode A (`{rows, checksum}`) and mode stream (both receivers, a failing and an unreachable receiver) against mode `full` |
 | `test_ballista_multiprocess.py` | a scheduler and two executors as separate processes: results, work on both executors, an executor without codecs (`--no-codecs`) cannot decode the plan |
 | `test_ballista_parquet.py` | `bench_client` on a generated dataset in the databio-8p layout (directories of Parquet files, edge cases), standalone and on a cluster |
 | `test_merge_correctness.py`, `test_nearest_correctness.py`, `test_coverage_subtract_correctness.py` | the `*_local` binaries (one process, plain DataFusion) against polars-bio |

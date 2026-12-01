@@ -374,7 +374,7 @@ fn read_cols_struct(buf: &[u8], pos: &mut usize) -> Result<Cols> {
 #[cfg(test)]
 mod query_tests {
     use super::*;
-    use crate::dist_options::{DistOptions, IndexMode, OverlapSide, ResultMode};
+    use crate::dist_options::{DistOptions, IndexMode, OverlapSide, ResultMode, StreamEndpoint};
     use std::path::PathBuf;
 
     fn payloads() -> Vec<DistPayload> {
@@ -398,10 +398,14 @@ mod query_tests {
 
     #[test]
     fn query_encode_decode_round_trip() {
-        let modes = [ResultMode::Full, ResultMode::Count, ResultMode::Checksum];
+        let modes = [ResultMode::Full, ResultMode::Count, ResultMode::Checksum, ResultMode::Stream];
         let index = [(IndexMode::Shared, OverlapSide::Smaller), (IndexMode::Local, OverlapSide::Right)];
         for payload in payloads() {
             for (mode, (index_mode, overlap_side)) in modes.iter().zip(index.iter().cycle()) {
+                let stream_endpoint = (*mode == ResultMode::Stream).then(|| StreamEndpoint {
+                    url: "grpc://127.0.0.1:50051".into(),
+                    token: u64::MAX - 7,
+                });
                 let query = DistQuery {
                     payload: payload.clone(),
                     options: DistOptions {
@@ -410,6 +414,7 @@ mod query_tests {
                         index_mode: *index_mode,
                         overlap_side: *overlap_side,
                         index_dir: PathBuf::from("/tmp/bio index"),
+                        stream_endpoint,
                     },
                 };
                 assert_eq!(DistQuery::decode(&query.encode()), Some(query.clone()));

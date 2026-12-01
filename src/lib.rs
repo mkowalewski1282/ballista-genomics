@@ -16,8 +16,10 @@
 //! - `logical_codec`   - `BioDistLogicalCodec`: provider serialization (client -> scheduler)
 //! - `physical_codec`  - `IntervalJoinPhysicalCodec`: IntervalJoinExec serialization
 //! - `result_sink`     - `ResultSinkExec`: result mode A (row count and checksum per partition)
+//! - `result_stream`   - `ResultStreamExec`: result mode stream (the result sent to the client over Flight)
 //! - `row_range`       - equal split of the probe input into row ranges (`RowRangeParquetSource`)
 //! - `dist_udtf`       - registration of the operations as SQL table functions
+//! - `flight_stream`   - result mode stream: the Flight sender of the tasks and the client's receiver
 //! - `index_file`      - the index file of index mode shared (Arrow IPC, mapped without a copy)
 //! - `indexed_probe`   - `IndexedProbeExec`: an indexed operation in one stage, the index built once
 //! - `index_lock`      - building an index once per host under a lock file
@@ -36,6 +38,7 @@ pub mod dist_options;
 pub mod dist_payload;
 pub mod dist_provider;
 pub mod dist_udtf;
+pub mod flight_stream;
 pub mod index_file;
 pub mod indexed_probe;
 pub mod index_lock;
@@ -43,6 +46,7 @@ pub mod index_registry;
 pub mod logical_codec;
 pub mod physical_codec;
 pub mod result_sink;
+pub mod result_stream;
 pub mod row_range;
 pub mod runner;
 pub mod scenario;

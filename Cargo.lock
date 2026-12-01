@@ -655,6 +655,7 @@ name = "ballista_genomics"
 version = "0.1.0"
 dependencies = [
  "ahash",
+ "arrow-flight",
  "async-trait",
  "ballista",
  "ballista-core",
@@ -671,6 +672,8 @@ dependencies = [
  "prost",
  "tempfile",
  "tokio",
+ "tokio-stream",
+ "tonic",
  "tracing",
  "tracing-subscriber",
 ]

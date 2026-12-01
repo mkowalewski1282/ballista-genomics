@@ -40,6 +40,12 @@ async-trait = "0.1"
 prost = "0.14"
 # bench_client: streaming consumption of the result (StreamExt); version taken from Cargo.lock.
 futures = "0.3"
+# Result mode stream (flight_stream.rs): the Flight sender of the tasks and the client's
+# receiver. The versions Ballista already builds (Cargo.lock), and tokio-stream with the `net`
+# feature Ballista enables, so nothing is downloaded or rebuilt.
+arrow-flight = "59.3.2"
+tonic = "0.14"
+tokio-stream = { version = "0.1", features = ["net"] }
 # bench_client: checksum - CRC-32 of the contig; version taken from Cargo.lock
 # (already used by flate2 with the same features, so no dependency rebuild).
 crc32fast = "1.5"

@@ -40,6 +40,10 @@ STAGE_RE = re.compile(r"SuccessfulStage\[stage_id=(\d+), partitions=(\d+)\]")
 #: partitioning: Hash([chrom@0], 4)` (in 53 without `upstream_stage`).
 HASH_READER_RE = re.compile(r"ShuffleReaderExec: upstream_stage: \d+, partitioning: Hash\(\[chrom")
 
+#: The result modes whose last stage ends in a node of this crate, and that node: result mode A
+#: (`ResultSinkExec`) and mode stream (`ResultStreamExec`, the built-in receiver).
+SUMMARY_MODES = [("count", "ResultSinkExec"), ("stream-count", "ResultStreamExec")]
+
 
 def _run_binary(binary: Path, args: list[str], timeout: int) -> subprocess.CompletedProcess:
     """Runs a debug binary in standalone mode; a missing binary is an error, not a skip."""
@@ -82,17 +86,21 @@ def _explain(op: str) -> tuple[str, list[tuple[int, int]]]:
 # --------------------------------------------------------------------------
 
 
-def test_merge_two_stages_no_contig_hash(parquet_dirs, tmp_path):
+@pytest.mark.parametrize("result_mode, sink", SUMMARY_MODES)
+def test_merge_two_stages_no_contig_hash(result_mode, sink, parquet_dirs, tmp_path):
     """Parquet, P = 3: exactly two stages - the equal parts merged in parallel (3 tasks), then
-    one task gluing the sorted partial results; nothing is hashed by chromosome."""
+    one task gluing the sorted partial results; nothing is hashed by chromosome. The result
+    node (sink or stream) sits on the gluing task, no exchange below it."""
     left, _ = parquet_dirs
     txt, stages = _client_explain(["--op", "merge", "--left", str(left)], tmp_path / "merge_explain.txt",
-                                  BIO_TARGET_PARTITIONS="3")
+                                  result_mode, BIO_TARGET_PARTITIONS="3")
     assert [p for _, p in stages] == [3, 1], txt
     assert not re.search(r"Hash\(\[(chrom|contig)", txt), txt
     first, second = txt.split("=========SuccessfulStage")[1:]
     assert "PartialMergeExec" in first and "DataSourceExec" in first and "rows_per_partition=[4, 4, 4]" in first, txt
-    assert "FinalMergeExec" in second and "ResultSinkExec" in second and "DataSourceExec" not in second, txt
+    assert "FinalMergeExec" in second and sink in second and "DataSourceExec" not in second, txt
+    order = [line.strip().split(":")[0] for line in second.splitlines() if line.strip()[:1].isalpha()]
+    assert order[:3] == ["ShuffleWriterExec", sink, "FinalMergeExec"], order
 
 
 def test_merge_runs_in_two_phases():
@@ -215,12 +223,14 @@ def _metric(block: str, name: str) -> int:
     return int(found[0])
 
 
-def _client_explain(args: list[str], target: Path, **env: str) -> tuple[str, list[tuple[int, int]]]:
-    """EXPLAIN ANALYZE of a bench_client scenario in result mode A (count) with extra environment."""
+def _client_explain(args: list[str], target: Path, result_mode: str = "count",
+                    **env: str) -> tuple[str, list[tuple[int, int]]]:
+    """EXPLAIN ANALYZE of a bench_client scenario in result mode A (count, by default) or another
+    mode, with extra environment."""
     if not CLIENT_BINARY.exists():
         pytest.fail("missing binary bench_client - build it: CARGO_BUILD_JOBS=1 cargo build --bins")
     r = subprocess.run(
-        [str(CLIENT_BINARY), *args, "--result-mode", "count", "--explain-analyze", str(target)],
+        [str(CLIENT_BINARY), *args, "--result-mode", result_mode, "--explain-analyze", str(target)],
         cwd=BALLISTA_DIR, capture_output=True, text=True, timeout=180,
         env={**os.environ, "BIO_INDEX_DIR": str(target.parent / "index"), **env},
     )
@@ -271,14 +281,17 @@ def test_overlap_tie_indexes_df2(tmp_path):
     assert _metric(probe, "index_rows") == len(FIXTURE_A), txt
 
 
-def test_no_shuffle_of_input_data(parquet_dirs, tmp_path):
+@pytest.mark.parametrize("result_mode, sink", SUMMARY_MODES)
+def test_no_shuffle_of_input_data(result_mode, sink, parquet_dirs, tmp_path):
     """The only exchange of overlap is the result: the single stage reads the probe input
     from files (no ShuffleReaderExec) and writes only the sink's rows (no hash or round-robin
-    repartitioning of the input)."""
+    repartitioning of the input). In mode stream the result itself leaves the stage over Flight,
+    above no exchange either."""
     left, right = parquet_dirs
     txt, stages = _client_explain(
         ["--op", "overlap", "--left", str(left), "--right", str(right)],
         tmp_path / "overlap_explain.txt",
+        result_mode,
         BIO_TARGET_PARTITIONS="3",
     )
     assert len(stages) == 1, txt
@@ -286,7 +299,7 @@ def test_no_shuffle_of_input_data(parquet_dirs, tmp_path):
     writers = re.findall(r"ShuffleWriterExec: partitioning: (\w+)", txt)
     assert writers == ["UnknownPartitioning"], txt
     order = [line.strip().split(":")[0] for line in txt.splitlines() if line.strip()[:1].isalpha()]
-    assert order[-4:] == ["ShuffleWriterExec", "ResultSinkExec", "IndexedProbeExec", "DataSourceExec"], order
+    assert order[-4:] == ["ShuffleWriterExec", sink, "IndexedProbeExec", "DataSourceExec"], order
 
 
 @pytest.mark.skipif(len(os.sched_getaffinity(0)) < 2, reason="needs 2 free CPUs for 2 executors")
