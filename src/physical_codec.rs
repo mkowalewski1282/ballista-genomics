@@ -33,7 +33,7 @@ use datafusion::execution::TaskContext;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
 use datafusion::physical_plan::joins::PartitionMode;
-use datafusion_bio_function_ranges::{Algorithm, IntervalJoinExec, parse_intervals};
+use genomics_interval_kernels::datafusion_bio_function_ranges::{Algorithm, IntervalJoinExec, parse_intervals};
 use datafusion_proto::physical_plan::{PhysicalExtensionCodec, PhysicalProtoConverterExtension};
 use datafusion_proto::physical_plan::from_proto::parse_physical_expr;
 use datafusion_proto::physical_plan::to_proto::serialize_physical_expr;
@@ -42,15 +42,10 @@ use prost::Message;
 
 use crate::codec_io::{has_magic, read_bytes, read_u32, write_bytes, write_u32};
 
-/// `algorithm`/`low_memory` have NO public getters on IntervalJoinExec
-/// (checked empirically) - they cannot be read from an existing instance.
-/// But there is no need: they are values from the session's BioConfig (interval_join_algorithm/
-/// interval_join_low_memory, `runner::bio_session_config`), and the SCHEDULER and EXECUTOR have
-/// an identical configuration - so we KNOW them in advance, just like the session that built
-/// this node. One place for this assumption, for the codec and for rebuilding the node during
-/// planning (`dist_provider::collect_left_at_planning`).
-pub(crate) const INTERVAL_JOIN_ALGORITHM: Algorithm = Algorithm::Coitrees;
-pub(crate) const INTERVAL_JOIN_LOW_MEMORY: bool = false;
+// `algorithm`/`low_memory` have no public getters on IntervalJoinExec, so the codec writes and
+// checks the values the bio session fixes for every engine (genomics-interval-kernels,
+// `join_config.rs`).
+use genomics_interval_kernels::join_config::{INTERVAL_JOIN_ALGORITHM, INTERVAL_JOIN_LOW_MEMORY};
 
 #[derive(Debug)]
 pub struct IntervalJoinPhysicalCodec {

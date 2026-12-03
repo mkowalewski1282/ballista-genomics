@@ -1,4 +1,4 @@
-"""Operations on the indexed probe (src/indexed_probe.rs): the index is built once per query
+"""Operations on the indexed probe (genomics-interval-kernels src/indexed_probe.rs): the index is built once per query
 (index mode `shared`: one task builds it into a file, every executor maps it) or once per
 executor process (mode `local`), and the probe input is read in P equal parts in one stage.
 

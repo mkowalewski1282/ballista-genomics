@@ -52,7 +52,7 @@ use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::transport::{Endpoint, Server};
 use tonic::{Code, Request, Response, Status, Streaming};
 
-use crate::checksum::Checksum;
+use genomics_interval_kernels::checksum::Checksum;
 use crate::dist_options::{ReceiveMode, StreamEndpoint, STREAM_URL_SCHEME};
 use crate::dist_payload::DistOp;
 

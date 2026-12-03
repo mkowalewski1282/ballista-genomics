@@ -23,17 +23,11 @@ datafusion-proto = "55"
 # `datafusion`. The same version and no extra features as the copy `datafusion` already builds,
 # so the dependency adds nothing to the build.
 datafusion-datasource = { version = "=55.2.0", default-features = false }
-# Local copy of datafusion-bio-function-ranges v0.25.0 (DataFusion 55.2; polars-bio 0.37 ships
-# v0.24.0 with the same algorithms - a transitional period) with visibility patches and marked
-# logic patches - see vendor/PATCH.md. Its kernels run inside the nodes of this crate.
-datafusion-bio-function-ranges = { path = "vendor/datafusion-bio-function-ranges" }
-# The index types of the algorithm crate, named when an index is written to and read from a file:
-# the interval tree (vendored with patches, see [patch.crates-io] below) and the hash map of its
-# trees per chromosome; versions taken from Cargo.lock.
-coitrees = "0.4.0"
-ahash = "0.8.12"
-# The index file of index mode shared is mapped into memory (index_file.rs).
-memmap2 = "0.9"
+# The engine-independent kernels, index and planning (and the vendored interval crates with
+# their patches), shared with sail-genomics: https://github.com/mkowalewski1282/genomics-interval-kernels
+# A local checkout is used only through an explicit `cargo --config <file>` with a `[patch]`
+# section (README of genomics-interval-kernels), never through a committed file.
+genomics-interval-kernels = { git = "https://github.com/mkowalewski1282/genomics-interval-kernels", rev = "a7808068f74084b6e05907ee3817ffb8626aee49" }
 
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
@@ -46,18 +40,12 @@ futures = "0.3"
 arrow-flight = "59.3.2"
 tonic = "0.14"
 tokio-stream = { version = "0.1", features = ["net"] }
-# bench_client: checksum - CRC-32 of the contig; version taken from Cargo.lock
-# (already used by flate2 with the same features, so no dependency rebuild).
-crc32fast = "1.5"
 
 [dev-dependencies]
 # Temporary directories in the unit tests; version taken from Cargo.lock.
 tempfile = "3.27"
-
-# coitrees 0.4.0 (the interval tree of datafusion-bio-function-ranges) vendored with patches
-# that let a built tree be written to a file and used from mapped memory - see vendor/PATCH.md.
-[patch.crates-io]
-coitrees = { path = "vendor/coitrees" }
+# The helpers of the unit tests (random interval batches, a Parquet directory).
+genomics-interval-kernels = { git = "https://github.com/mkowalewski1282/genomics-interval-kernels", rev = "a7808068f74084b6e05907ee3817ffb8626aee49", features = ["test-util"] }
 
 # The development machine has only 3.5GB of RAM - linking these binaries (Ballista
 # scheduler + executor + all of DataFusion + bio-function-ranges) with full debug info

@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use datafusion::error::Result;
 use datafusion::prelude::CsvReadOptions;
-use datafusion_bio_function_ranges::create_bio_session;
+use genomics_interval_kernels::datafusion_bio_function_ranges::create_bio_session;
 
 // ---------------------------------------------------------------------------
 // The merge operation at the "local in DataFusion" level (the counterpart of the local

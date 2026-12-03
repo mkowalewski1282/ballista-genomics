@@ -48,7 +48,7 @@ use std::fs::File;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ballista_core::extension::SessionConfigExt;
-use ballista_genomics::checksum::Checksum;
+use genomics_interval_kernels::checksum::Checksum;
 use ballista_genomics::cli::{optional, parse_flags, required};
 use ballista_genomics::cluster::bio_ballista_config;
 use ballista_genomics::dist_options::{
@@ -497,6 +497,21 @@ async fn explain(
 /// Ballista versions and settings read from the same configuration that the client,
 /// scheduler and executors get (`bio_ballista_config`), not from constants - a test compares
 /// them with the values documented in the technical description.
+/// Where the kernels of this build come from: `git:<rev>` (the commit pinned in Cargo.lock,
+/// compiled from cargo's checkout of it) or `path:<dir>` (a local copy, e.g. through
+/// `cargo --config` with a `[patch]`; the benchmark harness rejects such builds).
+fn kernels_source() -> String {
+    let dir = genomics_interval_kernels::SOURCE_DIR;
+    let rev = env!("KERNELS_LOCK_SOURCE")
+        .strip_prefix("git+")
+        .and_then(|url| url.rsplit_once('#'))
+        .map(|(_, rev)| rev);
+    match rev {
+        Some(rev) if dir.contains("/git/checkouts/") => format!("git:{rev}"),
+        _ => format!("path:{dir}"),
+    }
+}
+
 fn version_info() -> String {
     let config = bio_ballista_config();
     let ballista = config.ballista_config();
@@ -509,7 +524,7 @@ fn version_info() -> String {
         "{{\"ballista\": \"{}\", \"datafusion\": \"{}\", \"adaptive_query_planner\": {}, \
          \"max_partitions_per_task\": {}, \"share_file_statistics_cache\": {}, \
          \"grpc_client_max_message_size\": {}, \"coalesce_enabled\": {}, \
-         \"shuffle_compression_codec\": \"{}\", \"coitrees_variant\": \"{}\"}}",
+         \"shuffle_compression_codec\": \"{}\", \"coitrees_variant\": \"{}\", \"kernels_source\": \"{}\"}}",
         ballista_core::BALLISTA_VERSION,
         datafusion::DATAFUSION_VERSION,
         config.ballista_adaptive_query_planner_enabled(),
@@ -518,7 +533,8 @@ fn version_info() -> String {
         config.ballista_grpc_client_max_message_size(),
         ballista.coalesce_enabled(),
         codec,
-        coitrees::VARIANT,
+        genomics_interval_kernels::COITREE_VARIANT,
+        kernels_source(),
     )
 }
 

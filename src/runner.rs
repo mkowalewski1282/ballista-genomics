@@ -9,14 +9,12 @@ use std::time::Instant;
 use ballista::prelude::SessionContextExt;
 use datafusion::arrow::array::{Array, StringArray};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::config::ConfigOptions;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::prelude::{SessionConfig, SessionContext as DFSessionContext};
-use datafusion_bio_function_ranges::BioConfig;
 
 use crate::cluster::{bio_ballista_config, bio_session_state};
 use crate::dist_options::DistOptions;
-use crate::dist_payload::DistOp;
+use crate::dist_payload::{DistOp, DistOpCodec};
 use crate::dist_udtf::DistTableFunction;
 
 /// Address of an external scheduler (e.g. `df://localhost:50050`). A non-empty value
@@ -142,9 +140,7 @@ pub fn bio_session_config() -> SessionConfig {
     // The binaries validate the variable at start-up (a usage error, exit code 2), so an
     // invalid value here is a programmer error.
     let partitions = target_partitions().unwrap_or_else(|e| panic!("{e}"));
-    SessionConfig::from(ConfigOptions::new())
-        .with_option_extension(BioConfig::default())
-        .with_target_partitions(partitions)
+    genomics_interval_kernels::session::bio_session_config(partitions)
 }
 
 pub struct OpSpec {

@@ -31,7 +31,6 @@
 //! groups of whole files.
 
 use std::fmt;
-use std::fs::File;
 use std::sync::Arc;
 
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -44,29 +43,23 @@ use datafusion::datasource::physical_plan::{
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::object_store::ObjectStore;
-use datafusion::object_store::local::LocalFileSystem;
 use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
-use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
 use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_expr::{LexOrdering, PhysicalExpr};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::{DisplayFormatType, ExecutionPlan};
-use datafusion::prelude::SessionContext;
 use datafusion_datasource::morsel::Morselizer;
 
-use crate::dist_payload::TableRef;
-use crate::dist_provider::register_source;
+use async_trait::async_trait;
+use genomics_interval_kernels::plan::ProbeSource;
+pub use genomics_interval_kernels::session::{FileRows, read_file_rows, table_rows};
+use genomics_interval_kernels::session::{parquet_rows, planned_scan};
+
+use crate::dist_payload::{Cols, TableRef};
 use crate::runner::bio_session_config;
 
 /// Splitting by whole files is used when it leaves the parts within 0.1% of each other.
 pub const FILE_ALIGN_TOLERANCE: f64 = 0.001;
-
-/// A file of the probe input and its row count (from the Parquet footer).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileRows {
-    pub path: String,
-    pub rows: u64,
-}
 
 /// A contiguous range of rows of one file; `file` is the index in the `&[FileRows]` slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,20 +67,6 @@ pub struct RowSegment {
     pub file: usize,
     pub first_row: u64,
     pub rows: u64,
-}
-
-/// Row counts of Parquet files, read from their footers only.
-pub fn read_file_rows(paths: &[String]) -> Result<Vec<FileRows>> {
-    paths
-        .iter()
-        .map(|path| {
-            let file = File::open(path)
-                .map_err(|e| DataFusionError::Execution(format!("{path}: {e}")))?;
-            let reader = SerializedFileReader::new(file)?;
-            let rows = reader.metadata().file_metadata().num_rows();
-            Ok(FileRows { path: path.clone(), rows: rows as u64 })
-        })
-        .collect()
 }
 
 /// Splits the rows of `files` (in the given order) into `parts` groups of segments.
@@ -283,52 +262,6 @@ impl FileSource for RowRangeParquetSource {
     }
 }
 
-/// The scan DataFusion plans for `table` (file listing, schema, reader options of the shared
-/// session configuration) and its files in path order, each once and whole.
-async fn planned_scan(table: &TableRef) -> Result<(FileScanConfig, Vec<PartitionedFile>)> {
-    let session = SessionContext::new_with_config(bio_session_config());
-    register_source(&session, table).await?;
-    let provider = session.table_provider(table.name.as_str()).await?;
-    let plan = provider.scan(&session.state(), None, &[], None).await?;
-    let config = plan
-        .downcast_ref::<DataSourceExec>()
-        .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>())
-        .ok_or_else(|| {
-            DataFusionError::Internal(format!("row_range_scan: {} is not a file scan", table.path))
-        })?
-        .clone();
-    let mut files: Vec<PartitionedFile> =
-        config.file_groups.iter().flat_map(|g| g.iter().cloned()).collect();
-    files.sort_by(|a, b| a.object_meta.location.cmp(&b.object_meta.location));
-    files.dedup_by(|a, b| a.object_meta.location == b.object_meta.location);
-    for file in &mut files {
-        file.range = None;
-    }
-    Ok((config, files))
-}
-
-/// Row counts of the Parquet files of a scan (footers only).
-fn parquet_rows(files: &[PartitionedFile]) -> Result<Vec<FileRows>> {
-    let local = LocalFileSystem::new();
-    let paths = files
-        .iter()
-        .map(|f| {
-            let path = local.path_to_filesystem(&f.object_meta.location)?;
-            Ok(path.to_string_lossy().into_owned())
-        })
-        .collect::<Result<Vec<_>>>()?;
-    read_file_rows(&paths)
-}
-
-/// Rows of a Parquet table from its footers; `None` for another format (CSV).
-pub async fn table_rows(table: &TableRef) -> Result<Option<u64>> {
-    let (config, files) = planned_scan(table).await?;
-    if !config.file_source().is::<ParquetSource>() {
-        return Ok(None);
-    }
-    Ok(Some(parquet_rows(&files)?.iter().map(|f| f.rows).sum()))
-}
-
 /// The probe scan of `table` in `parts` partitions (see the module documentation); `projection`
 /// as in `TableProvider::scan`.
 pub async fn row_range_scan(
@@ -337,7 +270,7 @@ pub async fn row_range_scan(
     projection: Option<&Vec<usize>>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     // The scan as DataFusion plans it for this table; only its file groups are replaced below.
-    let (config, files) = planned_scan(table).await?;
+    let (config, files) = planned_scan(table, bio_session_config().target_partitions()).await?;
     let builder = if config.file_source().is::<ParquetSource>() {
         let rows = parquet_rows(&files)?;
         let groups = split_rows(&rows, parts);
@@ -374,6 +307,20 @@ pub async fn row_range_scan(
     };
     let config = builder.with_projection_indices(projection.cloned())?.build();
     Ok(DataSourceExec::from_data_source(config))
+}
+
+/// The probe input of Ballista for the shared planning (`plan_operation`): the probe table read
+/// in `partitions` equal row ranges (`row_range_scan`), one per task.
+#[derive(Debug, Clone, Copy)]
+pub struct RowRangeProbe {
+    pub partitions: usize,
+}
+
+#[async_trait]
+impl ProbeSource for RowRangeProbe {
+    async fn probe_plan(&self, table: &TableRef, _cols: &Cols) -> Result<Arc<dyn ExecutionPlan>> {
+        row_range_scan(table, self.partitions, None).await
+    }
 }
 
 #[cfg(test)]

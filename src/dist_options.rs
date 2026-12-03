@@ -23,6 +23,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use datafusion::common::{DataFusionError, Result};
 
 use crate::codec_io::*;
+use genomics_interval_kernels::plan::IndexParams;
+pub use genomics_interval_kernels::types::{IndexMode, OverlapSide, ResultMode};
 
 pub const INDEX_MODE_ENV: &str = "BIO_INDEX_MODE";
 pub const OVERLAP_INDEX_SIDE_ENV: &str = "BIO_OVERLAP_INDEX_SIDE";
@@ -30,20 +32,6 @@ pub const INDEX_DIR_ENV: &str = "BIO_INDEX_DIR";
 /// `BIO_INDEX_DIR` unset or empty -> this subdirectory of the client's working directory (the
 /// working directory of the cluster processes in the benchmark harness).
 pub const DEFAULT_INDEX_SUBDIR: &str = ".bio_index";
-
-/// What the last stage hands to the client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResultMode {
-    /// The whole result, as before (correctness tests, `--output`).
-    Full,
-    /// Result mode A, measured runs: one row per partition with its row count.
-    Count,
-    /// Result mode A, validation runs: the row count and the additive checksum of the partition.
-    Checksum,
-    /// Every partition of the last stage sends its batches to the client's Flight endpoint
-    /// while they are computed (`ResultStreamExec`) and returns one row with its row count.
-    Stream,
-}
 
 /// What the client's receiver does with the streamed batches (mode `stream`). Not part of the
 /// query payload: the executors only send.
@@ -68,28 +56,13 @@ pub fn result_mode_from_cli(s: &str) -> Option<(ResultMode, Option<ReceiveMode>)
     })
 }
 
-impl ResultMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ResultMode::Full => "full",
-            ResultMode::Count => "count",
-            ResultMode::Checksum => "checksum",
-            ResultMode::Stream => "stream",
-        }
-    }
+/// The tags of the option enums in the encoded query options.
+pub trait OptionTag: Sized {
+    fn from_tag(tag: u8) -> Result<Self>;
+}
 
-    /// Modes `count` and `checksum`: the result stays with the data (`ResultSinkExec`).
-    pub fn is_mode_a(self) -> bool {
-        matches!(self, ResultMode::Count | ResultMode::Checksum)
-    }
-
-    /// The query returns one summary row `{rows, checksum}` per partition of the last stage
-    /// instead of the result: mode A and mode `stream`.
-    pub fn returns_summary(self) -> bool {
-        self != ResultMode::Full
-    }
-
-    pub fn from_tag(tag: u8) -> Result<Self> {
+impl OptionTag for ResultMode {
+    fn from_tag(tag: u8) -> Result<Self> {
         [ResultMode::Full, ResultMode::Count, ResultMode::Checksum, ResultMode::Stream]
             .get(tag as usize)
             .copied()
@@ -109,24 +82,8 @@ pub struct StreamEndpoint {
 /// The only scheme of a stream endpoint (plain gRPC, no TLS).
 pub const STREAM_URL_SCHEME: &str = "grpc://";
 
-/// Where the executors get the index from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IndexMode {
-    /// Built once per query, written to a file in `index_dir`, mapped by every executor.
-    Shared,
-    /// Built by every executor process on its own, in memory.
-    Local,
-}
-
-impl IndexMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            IndexMode::Shared => "shared",
-            IndexMode::Local => "local",
-        }
-    }
-
-    pub fn from_tag(tag: u8) -> Result<Self> {
+impl OptionTag for IndexMode {
+    fn from_tag(tag: u8) -> Result<Self> {
         [IndexMode::Shared, IndexMode::Local]
             .get(tag as usize)
             .copied()
@@ -134,23 +91,7 @@ impl IndexMode {
     }
 }
 
-/// The indexed side of overlap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OverlapSide {
-    /// The input with fewer rows (a tie -> df2).
-    Smaller,
-    /// Always df2, as polars-bio does.
-    Right,
-}
-
-impl OverlapSide {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            OverlapSide::Smaller => "smaller",
-            OverlapSide::Right => "right",
-        }
-    }
-
+impl OptionTag for OverlapSide {
     fn from_tag(tag: u8) -> Result<Self> {
         [OverlapSide::Smaller, OverlapSide::Right]
             .get(tag as usize)
@@ -216,6 +157,16 @@ impl DistOptions {
             index_dir,
             stream_endpoint: None,
         })
+    }
+
+    /// The index of the query, as the shared planning takes it.
+    pub fn index_params(&self) -> IndexParams {
+        IndexParams {
+            query_id: self.query_id,
+            index_mode: self.index_mode,
+            index_dir: self.index_dir.clone(),
+            overlap_side: self.overlap_side,
+        }
     }
 
     pub fn with_result_mode(mut self, result_mode: ResultMode) -> Self {
