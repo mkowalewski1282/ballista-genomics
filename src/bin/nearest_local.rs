@@ -7,7 +7,7 @@ use genomics_interval_kernels::datafusion_bio_function_ranges::create_bio_sessio
 // The nearest operation at the local level (like merge_local - NearestProvider
 // also builds a custom, private NearestExec directly in scan() and does not
 // delegate through session.sql() - the same distribution boundary as merge, see
-// vendor/PATCH.md).
+// vendor/PATCH.md of genomics-interval-kernels).
 
 #[tokio::main]
 async fn main() -> Result<()> {

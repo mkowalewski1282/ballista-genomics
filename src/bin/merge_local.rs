@@ -16,7 +16,7 @@ use genomics_interval_kernels::datafusion_bio_function_ranges::create_bio_sessio
 // custom physical node - MergeExec always appears. Distributing merge fully needs a
 // PhysicalExtensionCodec for MergeExec, which with private fields means either working
 // with the crate's authors or reimplementing it from scratch (the vendored copy makes
-// the fields public, see vendor/PATCH.md).
+// the fields public, see vendor/PATCH.md of genomics-interval-kernels).
 // This binary therefore verifies only LOCAL correctness (without Ballista).
 // ---------------------------------------------------------------------------
 

@@ -2,7 +2,7 @@
 //! distributed `overlap` with COITrees in Ballista.
 //!
 //! This required a local visibility patch in datafusion-bio-function-ranges
-//! (see vendor/PATCH.md) - without it ColIntervals (a required argument of
+//! (see vendor/PATCH.md of genomics-interval-kernels) - without it ColIntervals (a required argument of
 //! IntervalJoinExec::try_new()) could not be named at all from outside the crate.
 //!
 //! The codec's strategy: we do NOT serialize the node's ready-made physical tree directly
@@ -268,8 +268,8 @@ impl PhysicalExtensionCodec for IntervalJoinPhysicalCodec {
         // at decode time. In Ballista 55 that is too late: the scheduler narrows the plan's
         // leaves to the task's partitions (restrict_plan_to_partitions), and with Auto also the
         // left side, so a CollectLeft mode set here would index only a slice of the left table
-        // and lose pairs without any error. Therefore Auto -> CollectLeft is now resolved during
-        // planning (`dist_provider::collect_left_at_planning`), and there is NO conversion here:
+        // and lose pairs without any error. Therefore Auto -> CollectLeft has to be resolved
+        // during planning, and there is NO conversion here:
         // if Auto did reach the executor, IntervalJoinExec::execute() rejects it with the error
         // "unsupported PartitionMode Auto" - loudly, instead of computing from a slice.
         let partition_mode = byte_to_partition_mode(partition_mode_b)?;
@@ -292,7 +292,7 @@ impl PhysicalExtensionCodec for IntervalJoinPhysicalCodec {
         let _ = pos; // the last field, pos is not used any further
 
         // ColIntervals is not serialized separately - it is reconstructed from the filter through
-        // parse_intervals() (available thanks to the visibility patch, see vendor/PATCH.md).
+        // parse_intervals() (available thanks to the visibility patch, see vendor/PATCH.md of genomics-interval-kernels).
         // This is EXACTLY the function IntervalJoinPhysicalOptimizationRule uses to build
         // ColIntervals the first time - so the result is identical whether computed on the
         // client side or on the executor.

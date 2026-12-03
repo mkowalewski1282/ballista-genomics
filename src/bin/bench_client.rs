@@ -494,9 +494,6 @@ async fn explain(
     Ok(text.len())
 }
 
-/// Ballista versions and settings read from the same configuration that the client,
-/// scheduler and executors get (`bio_ballista_config`), not from constants - a test compares
-/// them with the values documented in the technical description.
 /// Where the kernels of this build come from: `git:<rev>` (the commit pinned in Cargo.lock,
 /// compiled from cargo's checkout of it) or `path:<dir>` (a local copy, e.g. through
 /// `cargo --config` with a `[patch]`; the benchmark harness rejects such builds).
@@ -512,6 +509,9 @@ fn kernels_source() -> String {
     }
 }
 
+/// Ballista versions and settings read from the same configuration that the client,
+/// scheduler and executors get (`bio_ballista_config`), not from constants - a test compares
+/// them with the values documented in the technical description.
 fn version_info() -> String {
     let config = bio_ballista_config();
     let ballista = config.ballista_config();

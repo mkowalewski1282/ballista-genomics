@@ -1,7 +1,8 @@
-//! A `PhysicalExtensionCodec` for the nodes of this crate - `IndexedProbeExec`
-//! (`indexed_probe.rs`), `PartialMergeExec` and `FinalMergeExec` (`two_phase_merge.rs`), the
-//! result sink of result mode A (`ResultSinkExec`, `result_sink.rs`), the result stream of mode
-//! stream (`ResultStreamExec`, `result_stream.rs`) - and for the probe scan
+//! A `PhysicalExtensionCodec` for the nodes of the operations - from genomics-interval-kernels
+//! `IndexedProbeExec` (`indexed_probe.rs`), `PartialMergeExec` and `FinalMergeExec`
+//! (`two_phase_merge.rs`) and the result sink of result mode A (`ResultSinkExec`,
+//! `result_sink.rs`); from this crate the result stream of mode stream (`ResultStreamExec`,
+//! `result_stream.rs`) - and for the probe scan
 //! with row ranges (`DataSourceExec` with `RowRangeParquetSource`, `row_range.rs`).
 //!
 //! A separate codec, not an extension of `physical_codec.rs`, deliberately: that one is
@@ -20,7 +21,7 @@
 //! `serialize_physical_expr`/`parse_physical_expr` at all and is much simpler.
 //!
 //! The nodes are built with a struct literal (thanks to the visibility patch, see
-//! vendor/PATCH.md, Patch 2), because the vendored crate provides no constructors for them.
+//! vendor/PATCH.md of genomics-interval-kernels, Patch 2), because the vendored crate provides no constructors for them.
 
 use std::sync::Arc;
 
