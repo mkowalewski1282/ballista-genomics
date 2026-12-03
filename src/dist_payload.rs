@@ -11,35 +11,31 @@
 //! `SessionConfig` accepts exactly ONE `LogicalExtensionCodec`, so a per-operation
 //! variant would mean a delegation chain with as many levels as there are
 //! operations.
+//!
+//! The types themselves (`DistOp`, `DistPayload`, `TableRef`, `Cols`) are data of the shared
+//! kernels (`genomics_interval_kernels::types`); their encoding is Ballista's and lives here
+//! (`DistOpCodec`, `PayloadCodec`).
 
 use crate::codec_io::*;
 use crate::dist_options::DistOptions;
 use datafusion::common::Result;
+pub use genomics_interval_kernels::types::{Cols, DistOp, DistPayload, TableRef};
 
-/// The operation tag - encoded as a `u8` right after MAGIC, on both sides of the codec.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DistOp {
-    Overlap = 0,
-    Merge = 1,
-    Subtract = 2,
-    Nearest = 3,
-    Coverage = 4,
+/// The operation tag - encoded as a `u8` right after MAGIC, on both sides of the codec - and the
+/// name of the operation's SQL table function.
+pub trait DistOpCodec: Sized {
+    fn tag(self) -> u8;
+    fn from_tag(b: u8) -> Option<Self>;
+    /// The name of the table function registered in SQL.
+    fn udtf_name(self) -> &'static str;
 }
 
-impl DistOp {
-    pub const ALL: [DistOp; 5] = [
-        DistOp::Overlap,
-        DistOp::Merge,
-        DistOp::Subtract,
-        DistOp::Nearest,
-        DistOp::Coverage,
-    ];
-
-    pub fn tag(self) -> u8 {
+impl DistOpCodec for DistOp {
+    fn tag(self) -> u8 {
         self as u8
     }
 
-    pub fn from_tag(b: u8) -> Option<Self> {
+    fn from_tag(b: u8) -> Option<Self> {
         Some(match b {
             0 => DistOp::Overlap,
             1 => DistOp::Merge,
@@ -50,8 +46,7 @@ impl DistOp {
         })
     }
 
-    /// The name of the table function registered in SQL.
-    pub fn udtf_name(self) -> &'static str {
+    fn udtf_name(self) -> &'static str {
         match self {
             DistOp::Overlap => "dist_overlap",
             DistOp::Merge => "dist_merge",
@@ -60,145 +55,23 @@ impl DistOp {
             DistOp::Coverage => "dist_coverage",
         }
     }
-
-    pub fn from_cli(s: &str) -> Option<Self> {
-        Some(match s {
-            "overlap" => DistOp::Overlap,
-            "merge" => DistOp::Merge,
-            "subtract" => DistOp::Subtract,
-            "nearest" => DistOp::Nearest,
-            "coverage" => DistOp::Coverage,
-            _ => return None,
-        })
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            DistOp::Overlap => "overlap",
-            DistOp::Merge => "merge",
-            DistOp::Subtract => "subtract",
-            DistOp::Nearest => "nearest",
-            DistOp::Coverage => "coverage",
-        }
-    }
-}
-
-/// A table to register on the receiver's side: a logical name + a path.
-/// The path can point to a single CSV file or to a DIRECTORY with several
-/// files - the latter matters because it gives more than one source partition, without
-/// which Ballista may not insert a shuffle at all.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TableRef {
-    pub name: String,
-    pub path: String,
-}
-
-impl TableRef {
-    pub fn new(name: impl Into<String>, path: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            path: path.into(),
-        }
-    }
-}
-
-/// A triple of column names (contig, start, end).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Cols(pub String, pub String, pub String);
-
-impl Cols {
-    pub fn as_tuple(&self) -> (String, String, String) {
-        (self.0.clone(), self.1.clone(), self.2.clone())
-    }
-
-    pub fn as_refs(&self) -> (&str, &str, &str) {
-        (&self.0, &self.1, &self.2)
-    }
-
-    pub fn as_vec(&self) -> Vec<String> {
-        vec![self.0.clone(), self.1.clone(), self.2.clone()]
-    }
 }
 
 pub const DIST_LOGICAL_MAGIC: u32 = 0xD157_0004;
 /// A query: `DistOptions` followed by an encoded `DistPayload`.
 pub const DIST_QUERY_MAGIC: u32 = 0xD157_0005;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DistPayload {
-    Overlap {
-        left: TableRef,
-        right: TableRef,
-        cols: Cols,
-        strict: bool,
-    },
-    Merge {
-        table: TableRef,
-        cols: Cols,
-        min_dist: i64,
-        strict: bool,
-    },
-    Subtract {
-        left: TableRef,
-        right: TableRef,
-        lcols: Cols,
-        rcols: Cols,
-        strict: bool,
-    },
-    Nearest {
-        left: TableRef,
-        right: TableRef,
-        lcols: Cols,
-        rcols: Cols,
-        strict: bool,
-        k: u32,
-        include_overlaps: bool,
-        compute_distance: bool,
-    },
-    Coverage {
-        left: TableRef,
-        right: TableRef,
-        lcols: Cols,
-        rcols: Cols,
-        strict: bool,
-        coverage: bool,
-    },
+/// The binary encoding of an operation's parameters.
+pub trait PayloadCodec {
+    fn encode(&self) -> Vec<u8>;
+    /// `None` means "this is not our payload" - the codec should then delegate onwards.
+    fn decode(buf: &[u8]) -> Option<Self>
+    where
+        Self: Sized;
 }
 
-impl DistPayload {
-    pub fn op(&self) -> DistOp {
-        match self {
-            DistPayload::Overlap { .. } => DistOp::Overlap,
-            DistPayload::Merge { .. } => DistOp::Merge,
-            DistPayload::Subtract { .. } => DistOp::Subtract,
-            DistPayload::Nearest { .. } => DistOp::Nearest,
-            DistPayload::Coverage { .. } => DistOp::Coverage,
-        }
-    }
-
-    /// All the tables the receiver must register before building the provider.
-    /// The interval columns. The SQL functions take one triple for both inputs
-    /// (`dist_udtf.rs`), so `lcols` and `rcols` are always equal.
-    pub fn cols(&self) -> &Cols {
-        match self {
-            DistPayload::Overlap { cols, .. } | DistPayload::Merge { cols, .. } => cols,
-            DistPayload::Subtract { lcols, .. }
-            | DistPayload::Nearest { lcols, .. }
-            | DistPayload::Coverage { lcols, .. } => lcols,
-        }
-    }
-
-    pub fn tables(&self) -> Vec<&TableRef> {
-        match self {
-            DistPayload::Overlap { left, right, .. } => vec![left, right],
-            DistPayload::Merge { table, .. } => vec![table],
-            DistPayload::Subtract { left, right, .. } => vec![left, right],
-            DistPayload::Nearest { left, right, .. } => vec![left, right],
-            DistPayload::Coverage { left, right, .. } => vec![left, right],
-        }
-    }
-
-    pub fn encode(&self) -> Vec<u8> {
+impl PayloadCodec for DistPayload {
+    fn encode(&self) -> Vec<u8> {
         let mut buf = Vec::new();
         write_magic(&mut buf, DIST_LOGICAL_MAGIC);
         write_u8(&mut buf, self.op().tag());
@@ -276,8 +149,7 @@ impl DistPayload {
         buf
     }
 
-    /// `None` means "this is not our payload" - the codec should then delegate onwards.
-    pub fn decode(buf: &[u8]) -> Option<Self> {
+    fn decode(buf: &[u8]) -> Option<Self> {
         if !has_magic(buf, DIST_LOGICAL_MAGIC) {
             return None;
         }

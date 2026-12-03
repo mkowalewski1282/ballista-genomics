@@ -1,6 +1,6 @@
 """Row-order-independent checksum of an operation result.
 
-Definition — shared with src/checksum.rs (agreement is enforced by a test of
+Definition — shared with src/checksum.rs of genomics-interval-kernels (agreement is enforced by a test of
 genomics-engines-bench on the reference values in its tests/bench/checksum_vectors.py):
 
 - columns: `KEY_COLUMNS[op]` from tests/support/ops.py — the same ones `row_multiset` compares, so the

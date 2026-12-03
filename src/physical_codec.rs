@@ -2,7 +2,7 @@
 //! distributed `overlap` with COITrees in Ballista.
 //!
 //! This required a local visibility patch in datafusion-bio-function-ranges
-//! (see vendor/PATCH.md) - without it ColIntervals (a required argument of
+//! (see vendor/PATCH.md of genomics-interval-kernels) - without it ColIntervals (a required argument of
 //! IntervalJoinExec::try_new()) could not be named at all from outside the crate.
 //!
 //! The codec's strategy: we do NOT serialize the node's ready-made physical tree directly
@@ -33,7 +33,7 @@ use datafusion::execution::TaskContext;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
 use datafusion::physical_plan::joins::PartitionMode;
-use datafusion_bio_function_ranges::{Algorithm, IntervalJoinExec, parse_intervals};
+use genomics_interval_kernels::datafusion_bio_function_ranges::{Algorithm, IntervalJoinExec, parse_intervals};
 use datafusion_proto::physical_plan::{PhysicalExtensionCodec, PhysicalProtoConverterExtension};
 use datafusion_proto::physical_plan::from_proto::parse_physical_expr;
 use datafusion_proto::physical_plan::to_proto::serialize_physical_expr;
@@ -42,15 +42,10 @@ use prost::Message;
 
 use crate::codec_io::{has_magic, read_bytes, read_u32, write_bytes, write_u32};
 
-/// `algorithm`/`low_memory` have NO public getters on IntervalJoinExec
-/// (checked empirically) - they cannot be read from an existing instance.
-/// But there is no need: they are values from the session's BioConfig (interval_join_algorithm/
-/// interval_join_low_memory, `runner::bio_session_config`), and the SCHEDULER and EXECUTOR have
-/// an identical configuration - so we KNOW them in advance, just like the session that built
-/// this node. One place for this assumption, for the codec and for rebuilding the node during
-/// planning (`dist_provider::collect_left_at_planning`).
-pub(crate) const INTERVAL_JOIN_ALGORITHM: Algorithm = Algorithm::Coitrees;
-pub(crate) const INTERVAL_JOIN_LOW_MEMORY: bool = false;
+// `algorithm`/`low_memory` have no public getters on IntervalJoinExec, so the codec writes and
+// checks the values the bio session fixes for every engine (genomics-interval-kernels,
+// `join_config.rs`).
+use genomics_interval_kernels::join_config::{INTERVAL_JOIN_ALGORITHM, INTERVAL_JOIN_LOW_MEMORY};
 
 #[derive(Debug)]
 pub struct IntervalJoinPhysicalCodec {
@@ -273,8 +268,8 @@ impl PhysicalExtensionCodec for IntervalJoinPhysicalCodec {
         // at decode time. In Ballista 55 that is too late: the scheduler narrows the plan's
         // leaves to the task's partitions (restrict_plan_to_partitions), and with Auto also the
         // left side, so a CollectLeft mode set here would index only a slice of the left table
-        // and lose pairs without any error. Therefore Auto -> CollectLeft is now resolved during
-        // planning (`dist_provider::collect_left_at_planning`), and there is NO conversion here:
+        // and lose pairs without any error. Therefore Auto -> CollectLeft has to be resolved
+        // during planning, and there is NO conversion here:
         // if Auto did reach the executor, IntervalJoinExec::execute() rejects it with the error
         // "unsupported PartitionMode Auto" - loudly, instead of computing from a slice.
         let partition_mode = byte_to_partition_mode(partition_mode_b)?;
@@ -297,7 +292,7 @@ impl PhysicalExtensionCodec for IntervalJoinPhysicalCodec {
         let _ = pos; // the last field, pos is not used any further
 
         // ColIntervals is not serialized separately - it is reconstructed from the filter through
-        // parse_intervals() (available thanks to the visibility patch, see vendor/PATCH.md).
+        // parse_intervals() (available thanks to the visibility patch, see vendor/PATCH.md of genomics-interval-kernels).
         // This is EXACTLY the function IntervalJoinPhysicalOptimizationRule uses to build
         // ColIntervals the first time - so the result is identical whether computed on the
         // client side or on the executor.

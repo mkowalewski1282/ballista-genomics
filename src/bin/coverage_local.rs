@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use datafusion::error::Result;
 use datafusion::prelude::CsvReadOptions;
-use datafusion_bio_function_ranges::create_bio_session;
+use genomics_interval_kernels::datafusion_bio_function_ranges::create_bio_session;
 
 // The coverage operation at the local level (like merge/nearest_local -
 // RangeTableFunction/CountOverlapsProvider also builds a custom, private

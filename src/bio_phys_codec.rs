@@ -1,7 +1,8 @@
-//! A `PhysicalExtensionCodec` for the nodes of this crate - `IndexedProbeExec`
-//! (`indexed_probe.rs`), `PartialMergeExec` and `FinalMergeExec` (`two_phase_merge.rs`), the
-//! result sink of result mode A (`ResultSinkExec`, `result_sink.rs`), the result stream of mode
-//! stream (`ResultStreamExec`, `result_stream.rs`) - and for the probe scan
+//! A `PhysicalExtensionCodec` for the nodes of the operations - from genomics-interval-kernels
+//! `IndexedProbeExec` (`indexed_probe.rs`), `PartialMergeExec` and `FinalMergeExec`
+//! (`two_phase_merge.rs`) and the result sink of result mode A (`ResultSinkExec`,
+//! `result_sink.rs`); from this crate the result stream of mode stream (`ResultStreamExec`,
+//! `result_stream.rs`) - and for the probe scan
 //! with row ranges (`DataSourceExec` with `RowRangeParquetSource`, `row_range.rs`).
 //!
 //! A separate codec, not an extension of `physical_codec.rs`, deliberately: that one is
@@ -20,17 +21,13 @@
 //! `serialize_physical_expr`/`parse_physical_expr` at all and is much simpler.
 //!
 //! The nodes are built with a struct literal (thanks to the visibility patch, see
-//! vendor/PATCH.md, Patch 2), because the vendored crate provides no constructors for them.
+//! vendor/PATCH.md of genomics-interval-kernels, Patch 2), because the vendored crate provides no constructors for them.
 
 use std::sync::Arc;
 
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
-use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
-use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use datafusion::physical_plan::{
-    ChildrenPropertiesMode, ExecutionPlan, PlanProperties, ReplaceChildrenOptions,
-};
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion_proto::physical_plan::{
@@ -41,12 +38,12 @@ use datafusion_proto::protobuf::PhysicalPlanNode;
 
 use crate::codec_io::*;
 use crate::physical_codec::IntervalJoinPhysicalCodec;
-use crate::dist_options::{IndexMode, ResultMode};
-use crate::dist_payload::{Cols, DistOp, TableRef};
-use crate::indexed_probe::{IndexedProbeExec, ProbeOp};
-use crate::two_phase_merge::{FinalMergeExec, PartialMergeExec};
+use crate::dist_options::{IndexMode, OptionTag, ResultMode};
+use crate::dist_payload::{Cols, DistOp, DistOpCodec, TableRef};
+use genomics_interval_kernels::indexed_probe::{IndexedProbeExec, ProbeOp};
+use genomics_interval_kernels::two_phase_merge::{FinalMergeExec, PartialMergeExec};
 use crate::dist_options::StreamEndpoint;
-use crate::result_sink::{NormalizedColumns, ResultSinkExec};
+use genomics_interval_kernels::result_sink::{NormalizedColumns, ResultSinkExec};
 use crate::result_stream::ResultStreamExec;
 use crate::row_range::{with_row_range, FileRowRange, RowRangeParquetSource};
 
@@ -74,36 +71,6 @@ impl Default for BioRangesPhysicalCodec {
             inner: Arc::new(IntervalJoinPhysicalCodec::default()),
         }
     }
-}
-
-/// `PlanProperties` with a dummy partitioning. It never ends up in a finished
-/// node: right after building the literal we call `recompute_with_children()`, which
-/// recomputes `cache` EXACTLY as the vendored code would (including the
-/// correct `EmissionType`). Thanks to this we do not even need to know whether an
-/// operation is `Incremental` or `Final` - and we eliminate a whole class of bugs of the
-/// kind "a locally built node has a state that a distributed executor rejects"
-/// (the `PartitionMode::Auto` bug in IntervalJoinExec).
-pub fn placeholder_props(schema: datafusion::arrow::datatypes::SchemaRef) -> Arc<PlanProperties> {
-    Arc::new(PlanProperties::new(
-        EquivalenceProperties::new(schema),
-        Partitioning::UnknownPartitioning(1),
-        EmissionType::Incremental,
-        Boundedness::Bounded,
-    ))
-}
-
-/// Replacing the children with a recomputation of `cache` - the counterpart of the former
-/// `with_new_children()` (deprecated in DataFusion 55): `replace_children` with
-/// `ChildrenPropertiesMode::Recompute` ends up in the vendored nodes' `with_new_children()`
-/// for them, so the result is the same.
-pub fn recompute_with_children(
-    plan: Arc<dyn ExecutionPlan>,
-    children: Vec<Arc<dyn ExecutionPlan>>,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    plan.replace_children(
-        children,
-        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-    )
 }
 
 /// `PartialMergeExec`, `FinalMergeExec` (`two_phase_merge.rs`): columns, `min_dist`, `strict`;

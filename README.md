@@ -5,9 +5,12 @@ The five genomic interval operations of [polars-bio](https://github.com/biodatag
 [Apache Ballista](https://github.com/apache/datafusion-ballista) 55, computed by the same
 algorithm crate polars-bio is built on,
 [`datafusion-bio-function-ranges`](https://github.com/biodatageeks/datafusion-bio-functions).
-Ballista and DataFusion are used as released; the algorithm crate and `coitrees` are vendored
-with visibility patches and four marked logic patches
-([`vendor/PATCH.md`](vendor/PATCH.md), section "LOGIC PATCHES (not visibility-only)").
+Ballista and DataFusion are used as released. The engine-independent part - the kernels, the
+index built once per query, the planning of an operation, result mode A - lives in
+[genomics-interval-kernels](https://github.com/mkowalewski1282/genomics-interval-kernels), which sail-genomics uses too, so both engines run the same
+code. There the algorithm crate and `coitrees` are vendored with visibility patches and four
+marked logic patches ([`vendor/PATCH.md`](https://github.com/mkowalewski1282/genomics-interval-kernels/blob/main/vendor/PATCH.md), section "LOGIC PATCHES (not
+visibility-only)"); this repository depends on a pinned commit of it (`Cargo.toml`, `rev`).
 
 The full technical description (codecs, the index built once per query, per-operation
 execution, Ballista settings, known limitations, the copy audit) is in
@@ -24,16 +27,17 @@ stage's physical plan from the scheduler to the executors. This crate adds the s
 a plan shape for a cluster:
 
 - **One index per query, equal parts of the other input.** Overlap, nearest, coverage and
-  subtract run in one stage of P tasks (`IndexedProbeExec`, `src/indexed_probe.rs`). Each task
+  subtract run in one stage of P tasks (`IndexedProbeExec` of genomics-interval-kernels,
+  planned by its `plan_operation`). Each task
   reads one of P equal row ranges of the probe input (`src/row_range.rs`) and streams it through
   the vendored kernel against an index of the whole other input. The index is built once per
   query and mapped by every executor (`BIO_INDEX_MODE=shared`, a lock file in `BIO_INDEX_DIR`,
-  `src/index_lock.rs`, `src/index_file.rs`) or built once per executor process
+  `index_lock.rs`, `index_file.rs` of genomics-interval-kernels) or built once per executor process
   (`BIO_INDEX_MODE=local`). No shuffle and no table inside the plan.
-- **Merge in two phases** (`src/two_phase_merge.rs`): each task merges its equal part
+- **Merge in two phases** (`two_phase_merge.rs` of genomics-interval-kernels): each task merges its equal part
   (`PartialMergeExec`), one task glues the seams between the parts (`FinalMergeExec`). Only the
   partial results are exchanged.
-- **Result mode A** (`src/result_sink.rs`, `bench_client --result-mode count|checksum`): each
+- **Result mode A** (`ResultSinkExec` of genomics-interval-kernels, `bench_client --result-mode count|checksum`): each
   task reduces its result to one row `{rows, checksum}` (`ResultSinkExec`), so the measured time
   covers the computation, not the transfer of the result to the client. Mode `full` returns the
   rows.
@@ -157,7 +161,7 @@ sequenceDiagram
     Note over S: 3b. DistQuery::decode<br/>→ DistBioProvider::build<br/>(session from bio_session_state)
     Note over S: 3c. TaskManager::submit_plan<br/>→ AdaptiveExecutionGraph::try_new
     Note over S: 3d. AdaptivePlanner::try_new<br/>→ create_physical_plan<br/>→ DistBioProvider::scan
-    Note over S: 3e. row_range_scan (P equal parts)<br/>→ IndexedProbeExec (overlap: kernel<br/>template from the vendored provider)<br/>or two_phase_merge; mode A:<br/>ResultSinkExec on top
+    Note over S: 3e. plan_operation (kernels) over<br/>row_range_scan (P equal parts)<br/>→ IndexedProbeExec (overlap: kernel<br/>template from the vendored provider)<br/>or two_phase_merge; mode A:<br/>ResultSinkExec on top
     Note over S: 3f. EnsureRequirements: no hash<br/>repartition (no node requires one)
     Note over S: 3g. DistributedExchangeRule<br/>→ stages ending in ShuffleWriterExec
 ```
@@ -219,11 +223,13 @@ crate: first an overview, then the parts in detail.
 flowchart TB
     OURS["ballista_genomics<br/>this repository (src/)"]
     BALLISTA["Apache Ballista 55.0.0<br/>client, scheduler, executor"]
-    BIO["datafusion-bio-function-ranges<br/>v0.25.0 (vendor/, patched)"]
+    KERNELS["genomics-interval-kernels<br/>pinned commit (shared with sail-genomics)"]
+    BIO["datafusion-bio-function-ranges<br/>v0.25.0 (vendored there, patched)"]
     DF["Apache DataFusion 55.2.0"]
 
     OURS -->|"binaries built on its parts,<br/>our codecs in its session"| BALLISTA
-    OURS -->|"our providers delegate<br/>scans and algorithms"| BIO
+    OURS -->|"plans and runs the operations<br/>with its nodes and planning"| KERNELS
+    KERNELS -->|"its nodes run<br/>the algorithms"| BIO
     OURS -.->|"our codecs implement<br/>its codec interfaces"| DF
     BALLISTA -->|"plans and runs on"| DF
     BIO -->|"operators built on"| DF
@@ -232,14 +238,16 @@ flowchart TB
 In words:
 
 - **ballista_genomics** (this repository): the binaries, the table functions `dist_*`, our table
-  provider, our execution nodes (`IndexedProbeExec`, `PartialMergeExec`, `FinalMergeExec`,
-  `ResultSinkExec`), the index file and its lock, and our codecs.
+  provider, the probe input split into row ranges, the result stream, and our codecs.
+- **genomics-interval-kernels** (a git dependency at a pinned commit): the execution nodes
+  (`IndexedProbeExec`, `PartialMergeExec`, `FinalMergeExec`, `ResultSinkExec`), the index, its
+  file and lock, the planning of an operation and the checksum - the code sail-genomics runs too.
 - **Apache Ballista**: the client, the scheduler and the executor; it cuts the plan into stages
   and moves tasks and shuffle data between processes.
-- **datafusion-bio-function-ranges** and **coitrees** (vendored): the interval algorithms
-  (interval join, merge, subtract, nearest, coverage) and the COITree; visibility patches make
-  public the items our nodes need, four marked logic patches let an index be prebuilt and borrowed
-  from a mapped file (`vendor/PATCH.md`).
+- **datafusion-bio-function-ranges** and **coitrees** (vendored in genomics-interval-kernels):
+  the interval algorithms (interval join, merge, subtract, nearest, coverage) and the COITree;
+  visibility patches make public the items the nodes need, four marked logic patches let an index
+  be prebuilt and borrowed from a mapped file ([`vendor/PATCH.md`](https://github.com/mkowalewski1282/genomics-interval-kernels/blob/main/vendor/PATCH.md)).
 - **Apache DataFusion**: plans and runs the query in every process; our codecs implement its
   codec interfaces (datafusion-proto).
 
@@ -251,8 +259,8 @@ In detail: [building and planning the query](#building-and-planning-the-query) �
 
 #### Building and planning the query
 
-Our binaries and session settings, our table function and providers, and the vendored providers
-and operators they delegate to.
+Our binaries and session settings, our table function and provider, the shared planning and
+nodes of genomics-interval-kernels, and the vendored providers and operators they delegate to.
 
 ```mermaid
 flowchart TB
@@ -261,7 +269,12 @@ flowchart TB
         BINS["binaries: ballista_node,<br/>bench_client, dist_ops<br/>runner::connect_from_env"]
         CLUSTER["cluster::bio_ballista_config<br/>cluster::bio_session_state"]
         UDTF["DistTableFunction<br/>dist_overlap / dist_merge /<br/>dist_subtract / dist_nearest /<br/>dist_coverage"]
-        PROV["DistBioProvider + DistQuery<br/>scan: row_range_scan (P parts),<br/>overlap_template, two_phase_merge"]
+        PROV["DistBioProvider + DistQuery<br/>scan: RowRangeProbe (P parts)<br/>+ sink of the result mode"]
+    end
+
+    subgraph KERN ["genomics-interval-kernels (pinned commit)"]
+        direction TB
+        PLAN["plan_operation, vendored_provider<br/>(overlap template, two_phase_merge)"]
         NODES["IndexedProbeExec (index_lock,<br/>index_file, index_registry,<br/>streaming_subtract)<br/>PartialMergeExec, FinalMergeExec<br/>ResultSinkExec"]
     end
 
@@ -269,7 +282,7 @@ flowchart TB
         BCLIENT["client: SessionContextExt::<br/>remote_with_state /<br/>standalone_with_state"]
     end
 
-    subgraph BIOV ["datafusion-bio-function-ranges<br/>v0.25.0 (vendor/, patched)"]
+    subgraph BIOV ["datafusion-bio-function-ranges<br/>v0.25.0 (vendored in genomics-interval-kernels, patched)"]
         direction TB
         BSESS["BioSessionExt::new_with_bio<br/>IntervalJoinPhysicalOptimizationRule"]
         BPROV["OverlapProvider, MergeProvider,<br/>SubtractProvider, NearestProvider,<br/>CountOverlapsProvider"]
@@ -284,8 +297,9 @@ flowchart TB
     BINS --> BCLIENT
     CLUSTER --> BSESS
     UDTF --> PROV
-    PROV -->|"schema, overlap template"| BPROV
-    PROV --> NODES
+    PROV -->|"probe input, index options"| PLAN
+    PLAN -->|"schema, overlap template"| BPROV
+    PLAN --> NODES
     NODES -->|"runs the kernels of"| BNODES
     BSESS --> BPROV
     BPROV --> BNODES
@@ -318,7 +332,7 @@ flowchart TB
         DFPROTO["datafusion-proto:<br/>LogicalExtensionCodec,<br/>PhysicalExtensionCodec,<br/>serialize_physical_expr /<br/>parse_physical_expr"]
     end
 
-    subgraph BIOV ["datafusion-bio-function-ranges<br/>v0.25.0 (vendor/, patched)"]
+    subgraph BIOV ["datafusion-bio-function-ranges<br/>v0.25.0 (vendored in genomics-interval-kernels, patched)"]
         direction TB
         BNODES["IntervalJoinExec"]
         BIDX["patch 1: pub mod intervals<br/>→ ColIntervals, parse_intervals"]
@@ -394,8 +408,9 @@ operation, the index built once, the plans and the reasons behind these strategi
 |---|---|
 | Apache Ballista (`ballista`, `ballista-core`, `ballista-scheduler`, `ballista-executor`) | 55.0.0 |
 | Apache DataFusion (`datafusion`, `datafusion-proto`) | 55.2.0 (`datafusion = "=55.2.0"`) |
-| `datafusion-bio-function-ranges` | v0.25.0, vendored in `vendor/` with visibility patches and logic patches ([LOGIC PATCHES](vendor/PATCH.md#logic-patches-not-visibility-only)) |
-| `coitrees` | 0.4.0, vendored in `vendor/` with a logic patch (L1 in [vendor/PATCH.md](vendor/PATCH.md#logic-patches-not-visibility-only)) |
+| `genomics-interval-kernels` | git, `rev` pinned in `Cargo.toml` (reported by `bench_client --version-info` as `kernels_source`) |
+| `datafusion-bio-function-ranges` | v0.25.0, vendored in genomics-interval-kernels with visibility patches and logic patches ([LOGIC PATCHES](https://github.com/mkowalewski1282/genomics-interval-kernels/blob/main/vendor/PATCH.md#logic-patches-not-visibility-only)) |
+| `coitrees` | 0.4.0, vendored in genomics-interval-kernels with a logic patch (L1 in [vendor/PATCH.md](https://github.com/mkowalewski1282/genomics-interval-kernels/blob/main/vendor/PATCH.md#logic-patches-not-visibility-only)) |
 | Rust | 1.95.0 (`rust-toolchain.toml`) |
 
 polars-bio 0.37 is built from `datafusion-bio-function-ranges` v0.24.0 on DataFusion 53; this
@@ -549,9 +564,10 @@ All of them use the data in `data/` or a dataset generated by the tests. The `re
 ## License
 
 Apache License 2.0 ([LICENSE](LICENSE)).
-`vendor/datafusion-bio-function-ranges/` is a copy of `datafusion/bio-function-ranges` from
+The vendored crates live in [genomics-interval-kernels](https://github.com/mkowalewski1282/genomics-interval-kernels):
+`datafusion-bio-function-ranges` is a copy of `datafusion/bio-function-ranges` from
 [biodatageeks/datafusion-bio-functions](https://github.com/biodatageeks/datafusion-bio-functions)
 (tag v0.25.0) by the BiodataGeeks Team, also Apache-2.0, with local visibility and logic
-patches; `vendor/coitrees/` is `coitrees` 0.4.0 by Daniel C. Jones, MIT, with a logic patch. The
-origin, licence and every patch are described in [vendor/PATCH.md](vendor/PATCH.md); the logic
-patches (not visibility-only) are listed first, under "LOGIC PATCHES".
+patches; `coitrees` 0.4.0 is by Daniel C. Jones, MIT, with a logic patch. The origin, licence and
+every patch are described in its [vendor/PATCH.md](https://github.com/mkowalewski1282/genomics-interval-kernels/blob/main/vendor/PATCH.md); the logic patches (not
+visibility-only) are listed first, under "LOGIC PATCHES".

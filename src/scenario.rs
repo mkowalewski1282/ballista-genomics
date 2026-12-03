@@ -111,3 +111,39 @@ impl Scenario {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dist_payload::Cols;
+    use genomics_interval_kernels::result_sink::normalized_columns;
+
+    /// `"src" AS "dst"` pairs of the scenario's SQL, in order.
+    fn scenario_aliases(op: DistOp, cols: &Cols) -> Vec<(String, String)> {
+        let scenario = Scenario {
+            op,
+            left: "a".into(),
+            right: (op != DistOp::Merge).then(|| "b".into()),
+            cols: [cols.0.clone(), cols.1.clone(), cols.2.clone()],
+        };
+        let sql = scenario.sql();
+        let select = &sql[..sql.find(" FROM ").unwrap()];
+        select
+            .split(", ")
+            .map(|item| {
+                let (src, dst) = item.trim_start_matches("SELECT ").split_once(" AS ").unwrap();
+                (src.trim_matches('"').to_string(), dst.trim_matches('"').to_string())
+            })
+            .collect()
+    }
+
+    /// Result mode A renames the columns exactly as the SQL of result mode `full` does, so the
+    /// checksums of the two modes agree.
+    #[test]
+    fn normalized_columns_match_scenario_aliases() {
+        let cols = Cols("contig".into(), "pos_start".into(), "pos_end".into());
+        for op in DistOp::ALL {
+            assert_eq!(normalized_columns(op, &cols).0, scenario_aliases(op, &cols), "{op:?}");
+        }
+    }
+}

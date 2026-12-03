@@ -16,7 +16,7 @@ use ballista_core::extension::SessionConfigExt;
 use datafusion::error::Result;
 use datafusion::execution::SessionState;
 use datafusion::prelude::{SessionConfig, SessionContext as DFSessionContext};
-use datafusion_bio_function_ranges::BioSessionExt;
+use genomics_interval_kernels::datafusion_bio_function_ranges::BioSessionExt;
 use datafusion_proto::logical_plan::LogicalExtensionCodec;
 use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 

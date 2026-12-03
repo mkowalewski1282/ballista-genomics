@@ -654,21 +654,17 @@ dependencies = [
 name = "ballista_genomics"
 version = "0.1.0"
 dependencies = [
- "ahash",
  "arrow-flight",
  "async-trait",
  "ballista",
  "ballista-core",
  "ballista-executor",
  "ballista-scheduler",
- "coitrees",
- "crc32fast",
  "datafusion",
- "datafusion-bio-function-ranges",
  "datafusion-datasource",
  "datafusion-proto",
  "futures",
- "memmap2",
+ "genomics-interval-kernels",
  "prost",
  "tempfile",
  "tokio",
@@ -993,6 +989,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 [[package]]
 name = "coitrees"
 version = "0.4.0"
+source = "git+https://github.com/mkowalewski1282/genomics-interval-kernels?rev=2acdf1733d6b94a71586b0bc8fbecd33b080d55a#2acdf1733d6b94a71586b0bc8fbecd33b080d55a"
 
 [[package]]
 name = "colorchoice"
@@ -1234,6 +1231,7 @@ dependencies = [
 [[package]]
 name = "datafusion-bio-function-ranges"
 version = "0.25.0"
+source = "git+https://github.com/mkowalewski1282/genomics-interval-kernels?rev=2acdf1733d6b94a71586b0bc8fbecd33b080d55a#2acdf1733d6b94a71586b0bc8fbecd33b080d55a"
 dependencies = [
  "ahash",
  "async-trait",
@@ -2246,6 +2244,23 @@ checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
 dependencies = [
  "typenum",
  "version_check",
+]
+
+[[package]]
+name = "genomics-interval-kernels"
+version = "0.1.0"
+source = "git+https://github.com/mkowalewski1282/genomics-interval-kernels?rev=2acdf1733d6b94a71586b0bc8fbecd33b080d55a#2acdf1733d6b94a71586b0bc8fbecd33b080d55a"
+dependencies = [
+ "ahash",
+ "async-trait",
+ "coitrees",
+ "crc32fast",
+ "datafusion",
+ "datafusion-bio-function-ranges",
+ "futures",
+ "memmap2",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -4235,6 +4250,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "superintervals"
 version = "0.27.0"
+source = "git+https://github.com/mkowalewski1282/genomics-interval-kernels?rev=2acdf1733d6b94a71586b0bc8fbecd33b080d55a#2acdf1733d6b94a71586b0bc8fbecd33b080d55a"
 dependencies = [
  "aligned-vec",
  "serde",

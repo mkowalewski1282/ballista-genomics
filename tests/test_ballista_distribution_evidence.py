@@ -193,11 +193,11 @@ def test_no_broadcast_symbols_left():
 
 def test_overlap_crosses_serialization_boundary():
     """
-    Overlap runs on the executors: the indexed probe (`IndexedProbeExec`, src/indexed_probe.rs)
+    Overlap runs on the executors: the indexed probe (`IndexedProbeExec`, genomics-interval-kernels src/indexed_probe.rs)
     sits in a stage that the executors run and that writes the stage result
     (ShuffleWriterExec); that is, the logical and physical codecs worked. The join itself is
     built inside the node from a template carried in the plan, with the prebuilt build side
-    (vendor/PATCH.md, L2), so `IntervalJoinExec` does not appear as a plan node.
+    (vendor/PATCH.md of genomics-interval-kernels, L2), so `IntervalJoinExec` does not appear as a plan node.
     """
     txt, stages = _explain("overlap")
     assert len(stages) == 1, txt
@@ -359,6 +359,26 @@ def _version_info() -> dict:
     r = _run_client(["--version-info"], timeout=60)
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout)
+
+
+def _locked_kernels_rev() -> str:
+    """The revision of genomics-interval-kernels pinned in Cargo.lock (a git dependency)."""
+    lock = (BALLISTA_DIR / "Cargo.lock").read_text()
+    block = re.search(r'\[\[package\]\]\nname = "genomics-interval-kernels"\nversion = "[^"]+"\n(source = "[^"]+")?', lock)
+    assert block, "genomics-interval-kernels is not in Cargo.lock"
+    source = re.search(r'source = "git\+https://github\.com/mkowalewski1282/genomics-interval-kernels\?rev=([0-9a-f]{40})#([0-9a-f]{40})"', block.group(0))
+    assert source, f"genomics-interval-kernels is not a git dependency with a pinned rev: {block.group(0)}"
+    assert source.group(1) == source.group(2), block.group(0)
+    return source.group(2)
+
+
+def test_version_info_reports_pinned_kernels():
+    """
+    The kernels come from the commit pinned in Cargo.lock, and the binary says so: a build from a
+    local copy (`cargo --config` with a `[patch]`) reports `path:<dir>` and is rejected by the
+    benchmark harness.
+    """
+    assert _version_info()["kernels_source"] == f"git:{_locked_kernels_rev()}"
 
 
 def test_aqe_setting_is_explicit():

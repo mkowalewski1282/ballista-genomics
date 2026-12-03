@@ -2,11 +2,11 @@ use std::time::Instant;
 
 use datafusion::error::Result;
 use datafusion::prelude::CsvReadOptions;
-use datafusion_bio_function_ranges::create_bio_session;
+use genomics_interval_kernels::datafusion_bio_function_ranges::create_bio_session;
 
 // The subtract operation at the local level - SubtractProvider also builds a
 // custom, private SubtractExec directly (the same distribution boundary as
-// merge/nearest/coverage, see vendor/PATCH.md).
+// merge/nearest/coverage, see vendor/PATCH.md of genomics-interval-kernels).
 
 #[tokio::main]
 async fn main() -> Result<()> {

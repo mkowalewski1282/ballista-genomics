@@ -40,7 +40,7 @@ use futures::{Stream, StreamExt};
 use crate::dist_options::StreamEndpoint;
 use crate::dist_payload::DistOp;
 use crate::flight_stream::send_stream;
-use crate::result_sink::{result_mode_schema, NormalizedColumns, RenamedColumns};
+use genomics_interval_kernels::result_sink::{result_mode_schema, NormalizedColumns, RenamedColumns};
 
 /// See the module documentation.
 pub struct ResultStreamExec {
@@ -255,13 +255,13 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::bio_phys_codec::BioRangesPhysicalCodec;
-    use crate::checksum::Checksum;
+    use genomics_interval_kernels::checksum::Checksum;
     use crate::dist_options::{DistOptions, ReceiveMode, ResultMode};
     use crate::dist_payload::{Cols, DistPayload, DistQuery, TableRef};
     use crate::dist_provider::DistBioProvider;
     use crate::flight_stream::StreamReceiver;
-    use crate::result_sink::{normalized_columns, ResultSinkExec};
-    use crate::test_util::parquet_dir;
+    use genomics_interval_kernels::result_sink::{normalized_columns, ResultSinkExec};
+    use genomics_interval_kernels::test_util::parquet_dir;
     use datafusion::arrow::array::{Array, Int32Array, StringArray};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::catalog::TableProvider;
@@ -269,7 +269,7 @@ mod tests {
     use datafusion::datasource::source::DataSourceExec;
     use datafusion::physical_plan::{collect, displayable};
     use datafusion::prelude::SessionContext;
-    use datafusion_bio_function_ranges::BioSessionExt;
+    use genomics_interval_kernels::datafusion_bio_function_ranges::BioSessionExt;
     use datafusion_proto::physical_plan::AsExecutionPlan;
     use datafusion_proto::protobuf::PhysicalPlanNode;
 

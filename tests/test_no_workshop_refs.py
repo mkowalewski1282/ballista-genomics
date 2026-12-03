@@ -1,7 +1,6 @@
 """Content guard: every text file of the repository is in English and free of references to
 internal working notes.
 
-Vendored code (vendor/) is scanned too: its local patches and notes must be English as well.
 Not scanned: the engine submodules (engines/, each has its own guard), measurement results
 (bench/results/), version control, virtual environments, build output, the directories listed in
 .gitignore, binary files and this file. The patterns are ASCII only (Polish letters as \\u

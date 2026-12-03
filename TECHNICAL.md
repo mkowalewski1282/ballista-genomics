@@ -4,9 +4,13 @@
 subtract) on Apache Ballista **55.0.0** with DataFusion **55.2.0**. The operations themselves
 come from `datafusion-bio-function-ranges` **v0.25.0**, the algorithm crate polars-bio is built on
 (polars-bio 0.37 uses v0.24.0 with the same interval algorithms; v0.25.0 ports it to
-DataFusion 55). The crate is vendored in `vendor/` with visibility patches and four marked logic
-patches, as is `coitrees` 0.4.0 (`vendor/PATCH.md`, [section 9](#9-the-vendored-algorithm-crate)).
-Neither Ballista nor DataFusion is patched.
+DataFusion 55). The engine-independent code - the nodes, the index, the planning of an operation,
+the result sink of mode A, the checksum - is in [genomics-interval-kernels](https://github.com/mkowalewski1282/genomics-interval-kernels), a git
+dependency at a pinned commit that sail-genomics uses too; there the crate is vendored with
+visibility patches and four marked logic patches, as is `coitrees` 0.4.0 (its `vendor/PATCH.md`,
+[section 9](#9-the-vendored-algorithm-crate)). In this document `kernels/` = `src/` of
+genomics-interval-kernels and `vendor/` = its `vendor/`. Neither Ballista nor DataFusion is
+patched.
 
 This document describes how the integration works: the processes and what each of them builds,
 what is serialized where, why a task plan carries no table, how each operation executes, the
@@ -286,7 +290,7 @@ start at 0 (adaptive planner). The metrics of a stage are summed over its tasks.
 
 ### 6.1 overlap
 
-Overlap runs in ONE stage of P tasks (`src/indexed_probe.rs`, `DistBioProvider::scan_overlap`):
+Overlap runs in ONE stage of P tasks (`kernels/indexed_probe.rs`, planned by `plan_operation` in `kernels/plan.rs`):
 
 ```text
 =========SuccessfulStage[stage_id=0, partitions=3]=========
@@ -312,10 +316,10 @@ names. The template is not a child of the node, so Ballista neither restricts no
 it travels with the node (a few KB: expressions and the file list of the indexed input).
 
 **The index.** In `execute(p)` a task gets the index from the process registry
-(`index_registry.rs`). Index mode `shared` (the default): the first task on the host builds the
+(`kernels/index_registry.rs`). Index mode `shared` (the default): the first task on the host builds the
 build side from the template's scan with the kernel's own code (`build_prebuilt_build_side`,
 vendor/PATCH.md L2), writes it to `BIO_INDEX_DIR/<query_id>/overlap/index.arrow` under a lock
-file (`index_lock.rs`), and every process maps that file without a copy (`index_file.rs`): one
+file (`kernels/index_lock.rs`), and every process maps that file without a copy (`kernels/index_file.rs`): one
 build per query. Mode `local`: the first task of every process builds it in memory: one build per
 executor process. Either way the tasks of a process share the index through an `Arc`.
 
@@ -332,7 +336,7 @@ index_bytes=<n>`. The tests `test_overlap_single_stage_one_build`,
 
 ### 6.2 merge
 
-Merge runs in two phases without a shuffle of its input (`src/two_phase_merge.rs`). Phase 1:
+Merge runs in two phases without a shuffle of its input (`kernels/two_phase_merge.rs`). Phase 1:
 `PartialMergeExec`, one task per equal row range of the input, builds the vendored `MergeExec`
 over its part inside `execute` (in the plan, its `KeyPartitioned` requirement would force a hash
 shuffle by chromosome) and emits the merged intervals of the part sorted by chromosome,
@@ -362,7 +366,7 @@ ShuffleWriterExec: partitioning: UnknownPartitioning(1), metrics=[output_rows=4,
 
 One stage of the indexed probe: df2 is indexed - a COITree of its intervals per chromosome
 with their raw bounds (`build_coitree_from_batches`, no merging) - and df1 is streamed in P equal
-parts (`src/streaming_subtract.rs`). For every df1 interval the tree gives the overlapping df2
+parts (`kernels/streaming_subtract.rs`). For every df1 interval the tree gives the overlapping df2
 intervals (the query narrowed by one under `strict`, as the coverage kernel does), sorted by
 start, and the uncovered fragments are cut with the arithmetic of polars-bio's subtract
 (`strict`: fragments end at `rs`, the cursor resumes at `re`; weak: `rs - 1` and `re + 1`).
@@ -461,7 +465,7 @@ differ. `bench_client --version-info` prints the values read from the cluster co
   `rename` in a local file system ([Index once](#index-once)).
 - **A killed builder.** A builder process killed before it writes the index or the error file
   leaves only the lock; the tasks waiting for it fail after `DEFAULT_INDEX_WAIT` (600 s) instead
-  of at once (`src/index_lock.rs`).
+  of at once (`kernels/index_lock.rs`).
 - **Index directories of a dead client.** The client that issued a query removes its index
   directory when the query ends (`remove_issued_index_dirs`); a client that dies leaves
   `BIO_INDEX_DIR/<query id>` behind.
@@ -498,7 +502,8 @@ differ. `bench_client --version-info` prints the values read from the cluster co
 
 **Logic patches.** Besides the visibility patches below, the vendored crates carry logic
 patches, listed first in `vendor/PATCH.md` ("LOGIC PATCHES (not visibility-only)") and marked
-in the code with `// LOGIC PATCH (ballista-genomics)`: L1 - `coitrees` 0.4.0 vendored with a
+in the code with `// LOGIC PATCH (ballista-genomics)` (the marker predates the move to
+genomics-interval-kernels): L1 - `coitrees` 0.4.0 vendored with a
 fixed node layout, node storage that may be borrowed from a mapped index file and an export of
 the nodes; L2 - `IntervalJoinExec` accepts a prebuilt build side; L3, L4 - the arrays of
 `NearestIntervalIndex` and `CountOverlapIndex` may be borrowed. None changes an algorithm;
@@ -522,7 +527,7 @@ patches may differ), and how
 to move the patches to a new upstream version. Both patches are candidates for upstream; once
 they are released, the dependency can go back to the published crate. All construction of the
 patched nodes is confined to the `build_*_exec` functions (`src/bio_phys_codec.rs`,
-`src/indexed_probe.rs`), so a different upstream API shape (constructors and getters instead of
+`kernels/indexed_probe.rs`), so a different upstream API shape (constructors and getters instead of
 public fields) changes only those functions.
 
 ## 10. Building
@@ -540,6 +545,15 @@ public fields) changes only those functions.
   debug info the linker exhausted RAM and swap on the development laptop, whose Linux VM had
   3.5 GB of RAM at the time; see the comment in `Cargo.toml`). With one job a cold release build
   takes on the order of an hour on a 6-core laptop.
+- **The kernels.** `genomics-interval-kernels` is a git dependency with a pinned `rev`
+  (`Cargo.toml`); `Cargo.lock` records the same commit and CI builds with `--locked`.
+  `bench_client --version-info` reports `kernels_source`: `git:<rev>` for a build from cargo's
+  checkout of the pinned commit, `path:<dir>` for a build from a local copy (the benchmark harness
+  rejects such builds). A local copy is used only through an explicit config file, never through a
+  committed one: `cargo --config <file>` with
+  `[patch."https://github.com/mkowalewski1282/genomics-interval-kernels"]`
+  `genomics-interval-kernels = { path = "<dir>" }` (cargo then rewrites `Cargo.lock`; restore it
+  before committing).
 - **COITree variant.** `coitrees` picks its tree implementation at compile time: `AVXCOITree`
   with AVX2, `NeonCOITree` with NEON, `BasicCOITree` otherwise. polars-bio 0.37.0 builds its Linux
   x86_64 wheel with `-Ctarget-cpu=skylake` (its `publish_to_pypi.yml`), so its kernels use the AVX
@@ -578,7 +592,7 @@ With `RUST_LOG=info` the executors log every task they run and every index they 
 ## Index once
 
 Overlap, nearest, coverage and subtract run in one stage of P tasks (`IndexedProbeExec`,
-`src/indexed_probe.rs`). Every task streams its equal row range of the probe input through the
+`kernels/indexed_probe.rs`). Every task streams its equal row range of the probe input through the
 unchanged kernel of the vendored crate against an index of the whole other input; the index is
 built once per query, not once per task. The options travel with the query in its payload
 (`DistQuery`, `src/dist_options.rs`), so the scheduler and every executor act on the client's
@@ -591,7 +605,7 @@ values:
 | `BIO_INDEX_DIR` | a directory every cluster process sees | `<cwd>/.bio_index` | index files of mode `shared`, one subdirectory per query |
 
 **Mode `shared`.** Every task that needs the index calls `build_or_wait`
-(`src/index_lock.rs`) on `BIO_INDEX_DIR/<query id>/<kind>`:
+(`kernels/index_lock.rs`) on `BIO_INDEX_DIR/<query id>/<kind>`:
 
 1. `index.arrow` exists → it is loaded;
 2. otherwise the task tries to create `index.lock` with `create_new`; the one that succeeds builds
@@ -602,7 +616,7 @@ values:
 `create_new` and `rename` are atomic in a local file system, so the protocol holds for the
 processes of one host. Several hosts would need an atomic create on shared storage (for example a
 conditional write to object storage); that is not supported. The file is Arrow IPC with one
-section per tree or array (`src/index_file.rs`: header `BGIDX001` version 1 with the index kind,
+section per tree or array (`kernels/index_file.rs`: header `BGIDX001` version 1 with the index kind,
 the COITree variant and its node size; buffers aligned to 64 bytes). It is loaded with `mmap`
 and used where it lies: the COITree nodes and the index arrays are borrowed from the mapping
 (`COITree::from_borrowed`, `SliceStorage::borrow`), and the rows of the indexed input are decoded
@@ -612,7 +626,7 @@ from it by `StreamDecoder` with `require_alignment`, so their arrays point into 
 builds the index from the whole indexed input, the other tasks of that process wait for it.
 
 **Per-process registry.** In both modes the tasks of one executor process share one index per
-kind through `src/index_registry.rs` (a `OnceCell` per kind of the current query). When a task of
+kind through `kernels/index_registry.rs` (a `OnceCell` per kind of the current query). When a task of
 another query arrives, the entries of the previous query are dropped; its memory is freed when
 its last task ends. Index files are never removed by an executor: the client that issued the
 query removes its directory when the query ends (`dist_udtf::remove_issued_index_dirs`).
@@ -717,35 +731,36 @@ ResultStreamExec → {rows, checksum = null} → ShuffleWriterExec → client (P
 Every hop of the data from the input files to the result, for the nodes of this crate
 (`ResultSinkExec`, `ResultStreamExec`, `IndexedProbeExec`, `PartialMergeExec`, `FinalMergeExec`) and the kernels
 they run. "No" means the batches or buffers are passed by reference (`Arc`) or borrowed from a
-mapping; "yes" names the copy and why it is needed. Paths under `vendor/` are abbreviated:
-`ranges/` = `vendor/datafusion-bio-function-ranges/src/`.
+mapping; "yes" names the copy and why it is needed. Paths are abbreviated: `kernels/` =
+`src/` of genomics-interval-kernels (at the pinned commit), `ranges/` =
+`vendor/datafusion-bio-function-ranges/src/` there.
 
 | hop | where (file:line) | copy | why |
 |---|---|---|---|
 | Parquet file → probe batches (`IndexedProbeExec`, `PartialMergeExec` input) | `src/row_range.rs` (`RowRangeParquetSource`) | no (decode) | Parquet pages are decoded into Arrow arrays once; a row group that a part's range cuts is decoded whole ([section 8](#8-known-limitations)) |
-| probe batches → kernel | `src/indexed_probe.rs:512`, `:517`, `:555` | no | the kernel's child is the task's probe scan; batches are passed as `Arc`s |
+| probe batches → kernel | `kernels/indexed_probe.rs:499`, `:504`, `:542` | no | the kernel's child is the task's probe scan; batches are passed as `Arc`s |
 | indexed input → overlap index (build) | `ranges/physical_planner/joins/interval_join.rs:902` | yes | `build_left_data` concatenates the indexed input into one batch and builds the COITrees from it, as polars-bio does; once per query (`shared`) or per executor (`local`) |
-| indexed input → nearest index (build) | `src/indexed_probe.rs:344`, `:321` | yes | one batch of the indexed input (`concat_batches`) and the sorted per-chromosome arrays of `build_nearest_indexes` |
-| indexed input → coverage, count, subtract index (build) | `src/indexed_probe.rs:327`, `:335` | yes | `build_coitree_from_batches` copies the intervals into COITree nodes |
-| index → index file (write, mode `shared`) | `src/index_file.rs:178`, `:188`, `:203` | yes | `node_bytes` and `plain_bytes` copy the nodes and arrays into the IPC buffers, the rows are IPC-encoded; written one section at a time, once per query |
-| index file → index (load, mode `shared`) | `src/index_file.rs:334`, `:414`, `:422`, `:428` | no | `mmap` wrapped in one `Buffer` (`from_custom_allocation`); trees, arrays and rows borrowed from it |
-| index → tasks of one process | `src/index_registry.rs:69`, `src/indexed_probe.rs:524` | no | one `Arc<IndexData>` per kind; `RecordBatch::clone` clones `Arc`s |
+| indexed input → nearest index (build) | `kernels/indexed_probe.rs:331`, `:308` | yes | one batch of the indexed input (`concat_batches`) and the sorted per-chromosome arrays of `build_nearest_indexes` |
+| indexed input → coverage, count, subtract index (build) | `kernels/indexed_probe.rs:314`, `:322` | yes | `build_coitree_from_batches` copies the intervals into COITree nodes |
+| index → index file (write, mode `shared`) | `kernels/index_file.rs:178`, `:188`, `:203` | yes | `node_bytes` and `plain_bytes` copy the nodes and arrays into the IPC buffers, the rows are IPC-encoded; written one section at a time, once per query |
+| index file → index (load, mode `shared`) | `kernels/index_file.rs:334`, `:414`, `:422`, `:428` | no | `mmap` wrapped in one `Buffer` (`from_custom_allocation`); trees, arrays and rows borrowed from it |
+| index → tasks of one process | `kernels/index_registry.rs:69`, `kernels/indexed_probe.rs:511` | no | one `Arc<IndexData>` per kind; `RecordBatch::clone` clones `Arc`s |
 | nearest: indexed start/end → kernel | `ranges/nearest.rs:291` | yes | `get_nearest_stream` copies the start and end columns of the indexed batch into `Vec<i32>` once per task (for distances); not per probe batch |
 | overlap: probe batch → join keys and bounds (in the kernel) | `ranges/physical_planner/joins/interval_join.rs:1935` | yes (per probe batch) | the unchanged `IntervalJoinStream` evaluates the probe's bounds as new `Int32` arrays (`evaluate_as_i32`, e.g. `pos_end - 1` under `strict`) and hashes the chromosome keys, as in polars-bio |
 | overlap result columns | `ranges/physical_planner/joins/interval_join.rs:1628`, `:1631` | yes | `take` of the matching rows of both sides: the result rows are new |
 | nearest result columns | `ranges/nearest.rs:456`, `:463` | yes | `take` of the indexed and the probe rows |
 | coverage result columns | `ranges/interval_tree.rs:281` | no (probe columns) | the probe columns are reused, only the count column is new |
-| subtract: probe coordinates | `src/streaming_subtract.rs:83`, `:73`, `:74` | no (Utf8 / Utf8View / LargeUtf8, `Int32`) | read where they lie with the kernels' `get_join_col_arrays`; `Int64` or unsigned coordinates (e.g. inferred from CSV) are narrowed to `i32`, a copy per batch |
-| subtract result columns | `src/streaming_subtract.rs:151` | yes | the pieces of df1 rows are new rows: new start/end, `take` of the other columns |
-| merge phase 1: part → merged intervals (`PartialMergeExec`) | `src/two_phase_merge.rs:187`, `ranges/grouped_stream.rs:94` | yes | the kernel collects the part's coordinates per chromosome and sorts them; the merged intervals are new rows |
-| merge: partial results → phase 2 | `src/two_phase_merge.rs:68` | yes (shuffle) | the partial results cross tasks: shuffle file (Arrow IPC, uncompressed) and `SortPreservingMergeExec`; the only data merge exchanges |
-| merge phase 2: glue (`FinalMergeExec`) | `src/two_phase_merge.rs:261` | yes | the glued intervals are new rows (merge's result) |
-| result → sink (`ResultSinkExec`, mode A) | `src/result_sink.rs:111`, `:251` | no (mode `count`); yes (mode `checksum`) | key columns selected by `Arc`; in mode `count` only their lengths are read. Mode `checksum` turns every key column into per-row codes (`src/checksum.rs:65`; chromosomes cast to Utf8 at `:112`, coordinates to `Int64` at `:126`), new vectors per batch |
+| subtract: probe coordinates | `kernels/streaming_subtract.rs:83`, `:73`, `:74` | no (Utf8 / Utf8View / LargeUtf8, `Int32`) | read where they lie with the kernels' `get_join_col_arrays`; `Int64` or unsigned coordinates (e.g. inferred from CSV) are narrowed to `i32`, a copy per batch |
+| subtract result columns | `kernels/streaming_subtract.rs:151` | yes | the pieces of df1 rows are new rows: new start/end, `take` of the other columns |
+| merge phase 1: part → merged intervals (`PartialMergeExec`) | `kernels/two_phase_merge.rs:187`, `ranges/grouped_stream.rs:94` | yes | the kernel collects the part's coordinates per chromosome and sorts them; the merged intervals are new rows |
+| merge: partial results → phase 2 | `kernels/two_phase_merge.rs:68` | yes (shuffle) | the partial results cross tasks: shuffle file (Arrow IPC, uncompressed) and `SortPreservingMergeExec`; the only data merge exchanges |
+| merge phase 2: glue (`FinalMergeExec`) | `kernels/two_phase_merge.rs:261` | yes | the glued intervals are new rows (merge's result) |
+| result → sink (`ResultSinkExec`, mode A) | `kernels/result_sink.rs:110`, `:250` | no (mode `count`); yes (mode `checksum`) | key columns selected by `Arc`; in mode `count` only their lengths are read. Mode `checksum` turns every key column into per-row codes (`kernels/checksum.rs:67`; chromosomes cast to Utf8 at `:114`, coordinates to `Int64` at `:128`), new vectors per batch |
 | sink → client (mode A) | Ballista shuffle writer, Flight `do_get` | yes (one row per task) | `{rows, checksum}` of each task: 16 bytes per task cross processes |
-| result → stream (`ResultStreamExec`, mode `stream`) | `src/result_stream.rs:153`, `src/result_sink.rs:111` | no | all columns renamed to the normalized schema by `Arc` (`RenamedColumns`); the batches are passed to the sender as they come |
+| result → stream (`ResultStreamExec`, mode `stream`) | `src/result_stream.rs:153`, `kernels/result_sink.rs:110` | no | all columns renamed to the normalized schema by `Arc` (`RenamedColumns`); the batches are passed to the sender as they come |
 | view columns → sender (mode `stream`) | `src/result_stream.rs:116` (`to_wire_types`) | yes (`Utf8View`, `BinaryView` columns) | cast to `Utf8` / `Binary`: offsets and the bytes of every value are copied. A view column keeps every data buffer of the arrays it was taken from (`take`, `concat_batches`, Parquet pages), which Arrow IPC would send with every batch (1078 instead of 48 bytes per row of overlap fBrain-DS14718 × exons); without them a view still takes 16 bytes per value, a contig name as offset and bytes about 8. Overlap 7-8: 14.75 GB as views, 10.18 GB as offsets and bytes on the wire; the receivers get `Utf8` where the kernels produce `Utf8View` |
 | stream → socket (mode `stream`, sender) | `src/flight_stream.rs:507`, prost `encoding.rs:663` | yes (twice) | `FlightDataEncoder` writes the buffers of every batch into the body of a Flight message (Arrow IPC, uncompressed, split at about 2 MiB); prost then copies the message into tonic's send buffer, which hyper writes to the TCP socket. At most `STREAM_CHANNEL_CAPACITY` (2) batches wait between the operation and the encoder |
 | socket → receiver (mode `stream`, Rust receiver) | `src/flight_stream.rs:230`, tonic `codec/decode.rs:281`, arrow-flight `decode.rs:344` | yes (once or twice) | tonic copies the HTTP/2 frames of a message into its decode buffer; the message body is then wrapped as an Arrow buffer without a copy when it is 64-byte aligned, otherwise copied once more to align it; the batch is counted (or hashed, mode `stream-checksum`) and dropped |
 | sink → client (mode `stream`) | Ballista shuffle writer, Flight `do_get` | yes (one row per task) | as in mode A: `{rows, checksum = null}` of each task, after its stream is consumed |
 | result → client (mode `full`) | Ballista shuffle writer, Flight `do_get` | yes | every result row crosses processes (IPC file, then `do_get` with LZ4, [section 7](#7-ballista-55-configuration)) |
-| task plan → executor | `src/indexed_probe.rs` (`task_plan_is_small`) | no data | the plan carries paths, schemas, row ranges and the kernel template, about 7 KB ([section 5](#5-no-table-in-the-plan)) |
+| task plan → executor | `src/dist_provider.rs` (`task_plan_is_small`) | no data | the plan carries paths, schemas, row ranges and the kernel template, about 7 KB ([section 5](#5-no-table-in-the-plan)) |

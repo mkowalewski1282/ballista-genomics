@@ -1,2 +1,0 @@
-from .intervalmap import (
-    IntervalMap)

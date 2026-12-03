@@ -12,7 +12,7 @@ use datafusion::logical_expr::Expr;
 use datafusion::scalar::ScalarValue;
 
 use crate::dist_options::{fresh_query_id, DistOptions};
-use crate::index_registry::query_dir;
+use genomics_interval_kernels::index_registry::query_dir;
 use crate::dist_payload::{Cols, DistOp, DistPayload, DistQuery, TableRef};
 use crate::dist_provider::DistBioProvider;
 
