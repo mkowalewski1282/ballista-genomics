@@ -329,7 +329,7 @@ and runs it: the unchanged `IntervalJoinStream` of the kernel probes batch by ba
 
 Metrics of `IndexedProbeExec`, summed over the tasks of the stage: `index_builds` (1 in mode
 shared, one per executor process in mode local), `index_loads` (processes that mapped an index
-another process built), `index_rows` (rows of the indexed input, counted by the building task) and
+another process built), `index_rows` (rows of the indexed input - for subtract the union intervals - counted by the building task) and
 `index_build_time`; the building task also logs `index_build_ms=<n> index_rows=<n>
 index_bytes=<n>`. The tests `test_overlap_single_stage_one_build`,
 `test_overlap_local_builds_per_executor` and `test_no_shuffle_of_input_data` check this plan.
@@ -364,14 +364,16 @@ ShuffleWriterExec: partitioning: UnknownPartitioning(1), metrics=[output_rows=4,
 
 ### 6.3 subtract
 
-One stage of the indexed probe: df2 is indexed - a COITree of its intervals per chromosome
-with their raw bounds (`build_coitree_from_batches`, no merging) - and df1 is streamed in P equal
-parts (`kernels/streaming_subtract.rs`). For every df1 interval the tree gives the overlapping df2
-intervals (the query narrowed by one under `strict`, as the coverage kernel does), sorted by
-start, and the uncovered fragments are cut with the arithmetic of polars-bio's subtract
+One stage of the indexed probe: df2 is indexed - per chromosome, the union of its intervals,
+sorted and merged with the touching rule of `strict` (`SubtractIndex::from_batches`, kernels
+c50977d; a chromosome with an inverted interval keeps a COITree of its raw bounds) - and df1 is
+streamed in P equal parts (`kernels/streaming_subtract.rs`). For every df1 interval the union
+intervals in its range (two binary searches, the range narrowed by one under `strict`, as the
+coverage kernel does) are walked in order, and the uncovered fragments are cut with the
+arithmetic of polars-bio's subtract
 (`strict`: fragments end at `rs`, the cursor resumes at `re`; weak: `rs - 1` and `re + 1`).
-Empty df2 intervals split df1 as in polars-bio (the tree returns them), df2 intervals may overlap
-each other, extra df1 columns follow their row (`take`), start and end are `Int64`. The tree is on
+Empty df2 intervals split df1 as in polars-bio, df2 intervals may overlap each other (the union
+gives the same fragments as the previous per-row tree query and sort of the raw intervals), extra df1 columns follow their row (`take`), start and end are `Int64`. Coordinates are
 `i32`: a df1 coordinate outside `i32` is a query error (polars-bio's subtract works on `i64`).
 This replaces the vendored `SubtractExec`, whose `KeyPartitioned` inputs forced a hash shuffle of
 both inputs by chromosome and collected each chromosome whole; it is our own code, checked
@@ -616,7 +618,7 @@ values:
 `create_new` and `rename` are atomic in a local file system, so the protocol holds for the
 processes of one host. Several hosts would need an atomic create on shared storage (for example a
 conditional write to object storage); that is not supported. The file is Arrow IPC with one
-section per tree or array (`kernels/index_file.rs`: header `BGIDX001` version 1 with the index kind,
+section per tree or array (`kernels/index_file.rs`: header `BGIDX001` version 2 with the index kind,
 the COITree variant and its node size; buffers aligned to 64 bytes). It is loaded with `mmap`
 and used where it lies: the COITree nodes and the index arrays are borrowed from the mapping
 (`COITree::from_borrowed`, `SliceStorage::borrow`), and the rows of the indexed input are decoded
@@ -741,7 +743,7 @@ mapping; "yes" names the copy and why it is needed. Paths are abbreviated: `kern
 | probe batches → kernel | `kernels/indexed_probe.rs:499`, `:504`, `:542` | no | the kernel's child is the task's probe scan; batches are passed as `Arc`s |
 | indexed input → overlap index (build) | `ranges/physical_planner/joins/interval_join.rs:902` | yes | `build_left_data` concatenates the indexed input into one batch and builds the COITrees from it, as polars-bio does; once per query (`shared`) or per executor (`local`) |
 | indexed input → nearest index (build) | `kernels/indexed_probe.rs:331`, `:308` | yes | one batch of the indexed input (`concat_batches`) and the sorted per-chromosome arrays of `build_nearest_indexes` |
-| indexed input → coverage, count, subtract index (build) | `kernels/indexed_probe.rs:314`, `:322` | yes | `build_coitree_from_batches` copies the intervals into COITree nodes |
+| indexed input → coverage, count, subtract index (build) | `kernels/indexed_probe.rs:314`, `:322` | yes | `build_coitree_from_batches` copies the intervals into COITree nodes (coverage); `SubtractIndex::from_batches` copies them into the union arrays (subtract) |
 | index → index file (write, mode `shared`) | `kernels/index_file.rs:178`, `:188`, `:203` | yes | `node_bytes` and `plain_bytes` copy the nodes and arrays into the IPC buffers, the rows are IPC-encoded; written one section at a time, once per query |
 | index file → index (load, mode `shared`) | `kernels/index_file.rs:334`, `:414`, `:422`, `:428` | no | `mmap` wrapped in one `Buffer` (`from_custom_allocation`); trees, arrays and rows borrowed from it |
 | index → tasks of one process | `kernels/index_registry.rs:69`, `kernels/indexed_probe.rs:511` | no | one `Arc<IndexData>` per kind; `RecordBatch::clone` clones `Arc`s |
