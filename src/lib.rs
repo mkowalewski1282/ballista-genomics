@@ -34,7 +34,9 @@ pub mod dist_options;
 pub mod dist_payload;
 pub mod dist_provider;
 pub mod dist_udtf;
-pub mod flight_stream;
+/// The Flight transport of result mode stream, shared with sail-genomics (genomics-interval-kernels,
+/// feature `flight`).
+pub use genomics_interval_kernels::flight_stream;
 pub mod logical_codec;
 pub mod physical_codec;
 pub mod result_stream;

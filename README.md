@@ -41,10 +41,11 @@ a plan shape for a cluster:
   task reduces its result to one row `{rows, checksum}` (`ResultSinkExec`), so the measured time
   covers the computation, not the transfer of the result to the client. Mode `full` returns the
   rows.
-- **Result mode stream** (`src/result_stream.rs`, `src/flight_stream.rs`, `bench_client
-  --result-mode stream-count|stream-checksum`): each task sends its result over Arrow Flight to a
-  receiver of the client while it is computed (`ResultStreamExec`, `do_put`, uncompressed, no
-  disk), so the measured time covers the computation and the delivery of every row.
+- **Result mode stream** (`bench_client --result-mode stream-count|stream-checksum`; the
+  transport and `ResultStreamExec` are in genomics-interval-kernels, feature `flight`, shared with
+  sail-genomics): each task sends its result over Arrow Flight to a receiver of the client while it
+  is computed (`do_put`, uncompressed, no disk), so the measured time covers the computation and
+  the delivery of every row.
 - **SQL table functions** `dist_overlap`, `dist_nearest`, `dist_coverage`, `dist_merge` and
   `dist_subtract` (`src/dist_udtf.rs`), registered in the client session, and
   **`DistBioProvider`** (`src/dist_provider.rs`), a `TableProvider` that keeps the query

@@ -29,6 +29,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.kernels import kernels_dir, locked_kernels_rev
+
 BALLISTA_DIR = Path(__file__).resolve().parent.parent
 OUTPUT_DIR = BALLISTA_DIR / "output"
 TECHNICAL_DOC = BALLISTA_DIR / "TECHNICAL.md"
@@ -361,24 +363,13 @@ def _version_info() -> dict:
     return json.loads(r.stdout)
 
 
-def _locked_kernels_rev() -> str:
-    """The revision of genomics-interval-kernels pinned in Cargo.lock (a git dependency)."""
-    lock = (BALLISTA_DIR / "Cargo.lock").read_text()
-    block = re.search(r'\[\[package\]\]\nname = "genomics-interval-kernels"\nversion = "[^"]+"\n(source = "[^"]+")?', lock)
-    assert block, "genomics-interval-kernels is not in Cargo.lock"
-    source = re.search(r'source = "git\+https://github\.com/mkowalewski1282/genomics-interval-kernels\?rev=([0-9a-f]{40})#([0-9a-f]{40})"', block.group(0))
-    assert source, f"genomics-interval-kernels is not a git dependency with a pinned rev: {block.group(0)}"
-    assert source.group(1) == source.group(2), block.group(0)
-    return source.group(2)
-
-
 def test_version_info_reports_pinned_kernels():
     """
     The kernels come from the commit pinned in Cargo.lock, and the binary says so: a build from a
     local copy (`cargo --config` with a `[patch]`) reports `path:<dir>` and is rejected by the
     benchmark harness.
     """
-    assert _version_info()["kernels_source"] == f"git:{_locked_kernels_rev()}"
+    assert _version_info()["kernels_source"] == f"git:{locked_kernels_rev()}"
 
 
 def test_aqe_setting_is_explicit():
@@ -432,14 +423,15 @@ def test_aqe_partition_coalescing_is_off():
 
 
 def test_technical_doc_lists_copy_audit():
-    """TECHNICAL.md has the copy audit table, and every execution node of src/ is in it."""
+    """TECHNICAL.md has the copy audit table, and every execution node of a plan is in it: those of
+    src/ and those of genomics-interval-kernels (src/ at the pinned revision)."""
     text = TECHNICAL_DOC.read_text()
     assert "## Copy audit" in text, "no copy audit section"
     audit = text[text.index("## Copy audit"):]
     audit = audit[: audit.find("\n## ", 4)] if "\n## " in audit[4:] else audit
     assert "| hop |" in audit.lower() or "| Hop |" in audit, audit[:500]
     nodes = set()
-    for path in (BALLISTA_DIR / "src").rglob("*.rs"):
+    for path in [*(BALLISTA_DIR / "src").rglob("*.rs"), *(kernels_dir() / "src").rglob("*.rs")]:
         nodes.update(re.findall(r"impl ExecutionPlan for (\w+)", path.read_text()))
     assert nodes, "no execution nodes found"
     missing = sorted(n for n in nodes if f"`{n}`" not in audit)

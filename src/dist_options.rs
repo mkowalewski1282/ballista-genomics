@@ -33,15 +33,10 @@ pub const INDEX_DIR_ENV: &str = "BIO_INDEX_DIR";
 /// working directory of the cluster processes in the benchmark harness).
 pub const DEFAULT_INDEX_SUBDIR: &str = ".bio_index";
 
-/// What the client's receiver does with the streamed batches (mode `stream`). Not part of the
-/// query payload: the executors only send.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReceiveMode {
-    /// Count the rows (measured runs).
-    Count,
-    /// Count the rows and compute the checksum of the received batches (validation runs).
-    Checksum,
-}
+/// What the client's receiver does with the streamed batches (`ReceiveMode`), the client's Flight
+/// endpoint (`StreamEndpoint`) and its scheme: the types of the shared transport
+/// (genomics-interval-kernels, `flight_stream`).
+pub use genomics_interval_kernels::flight_stream::{ReceiveMode, StreamEndpoint, STREAM_URL_SCHEME};
 
 /// The `--result-mode` values of `bench_client`: `full`, `count`, `checksum`, and
 /// `stream-count` / `stream-checksum` (mode `stream` with the receiver's mode).
@@ -69,18 +64,6 @@ impl OptionTag for ResultMode {
             .ok_or_else(|| bad_tag("result mode", tag))
     }
 }
-
-/// The client's Flight endpoint in mode `stream` and the token of the run: the receiver
-/// accepts only streams that carry this token.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StreamEndpoint {
-    /// `grpc://<host>:<port>`.
-    pub url: String,
-    pub token: u64,
-}
-
-/// The only scheme of a stream endpoint (plain gRPC, no TLS).
-pub const STREAM_URL_SCHEME: &str = "grpc://";
 
 impl OptionTag for IndexMode {
     fn from_tag(tag: u8) -> Result<Self> {

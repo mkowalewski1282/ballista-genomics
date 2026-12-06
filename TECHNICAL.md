@@ -94,8 +94,8 @@ Module map:
 | `index_file`, `index_lock`, `index_registry` | the index file (mapped, no copy), the build-once lock protocol, the per-process registry |
 | `row_range` | `RowRangeParquetSource`, `row_range_scan`: the probe input in P equal parts of rows |
 | `result_sink` | `ResultSinkExec`: result mode A; `NormalizedColumns`, `RenamedColumns` |
-| `result_stream` | `ResultStreamExec`: result mode stream |
-| `flight_stream` | `send_stream`, `StreamReceiver`: the Flight transport of mode stream |
+| `result_stream` | re-export of the kernels' `ResultStreamExec` (result mode stream) and the tests that need this crate's codec and planning |
+| `flight_stream` | re-export of the kernels' Flight transport of mode stream (`send_stream`, `StreamReceiver`) |
 | `two_phase_merge` | `PartialMergeExec`, `FinalMergeExec`: merge in two phases |
 | `streaming_subtract` | subtract as a stream of df1 over the index of df2 |
 | `logical_codec` | `BioDistLogicalCodec` |
@@ -640,6 +640,11 @@ and `index_build_time`, visible in `EXPLAIN ANALYZE`.
 
 ## Result delivery (mode stream)
 
+The transport and the node that sends a task's result are in genomics-interval-kernels
+(`flight_stream`, `result_stream`, feature `flight`; paths `kernels/...` below), shared with
+sail-genomics, whose `mapInArrow` tasks send their results with the same code; this crate puts
+`ResultStreamExec` at the top of the last stage and encodes it in its plans.
+
 In mode `full` the last stage ends in Ballista's `ShuffleWriterExec`: the result is written to
 Arrow IPC files on the executors' disks, and the client fetches the partitions one after another
 over Flight `do_get` (LZ4, [section 7](#7-ballista-55-configuration)) once the job is
@@ -659,7 +664,7 @@ ResultStreamExec → {rows, checksum = null} → ShuffleWriterExec → client (P
   (`DistOptions.stream_endpoint`, `src/dist_options.rs`). They travel with the query to the
   scheduler and every executor, and `ResultStreamExec` carries them through the physical codec
   (`src/bio_phys_codec.rs`, tag 10). Mode `stream` without an endpoint is a plan error.
-- **One stream per partition of a task** (`src/result_stream.rs`). Each partition of
+- **One stream per partition of a task** (`kernels/result_stream.rs`). Each partition of
   `ResultStreamExec` opens one `do_put` with the descriptor path `[token as 16 hex digits,
   stream id]`. Ballista hands every task a plan restricted to its own partitions (the task sees
   partition 0 of 1 with `MAX_PARTITIONS_PER_TASK = 1`), and only the shuffle writer above knows
@@ -668,7 +673,7 @@ ResultStreamExec → {rows, checksum = null} → ShuffleWriterExec → client (P
   returns its summary row only after the receiver has answered the `do_put`, which it does after
   consuming the whole stream: when the query ends, every row is counted.
 - **End marker.** A complete stream ends with a message that carries only
-  `STREAM_END_MARKER` in its `app_metadata` (`src/flight_stream.rs:66`). A stream that ends
+  `STREAM_END_MARKER` in its `app_metadata` (`kernels/flight_stream.rs`). A stream that ends
   without it - the operation failed, the task was cancelled - is not a complete partition.
 - **No silent loss or duplication.** The receiver rejects a stream with a foreign token (a stream
   of another run), a second stream with the same id, and a stream without its end marker, and
@@ -683,11 +688,11 @@ ResultStreamExec → {rows, checksum = null} → ShuffleWriterExec → client (P
   not keep up. The receiver holds its window, one message in tonic's buffer and one decoded
   batch, dropped after counting. Neither side buffers the result.
 - **HTTP/2 windows of the built-in receiver** (`ReceiverWindows::TUNED`,
-  `src/flight_stream.rs`): 8 MiB per stream and per connection (every stream has its own
+  `kernels/flight_stream.rs`): 8 MiB per stream and per connection (every stream has its own
   connection) and 1 MiB frames. With hyper's server defaults (1 MiB windows, 16 KiB frames) a
   sender stalls after 1 MiB while the receiver decodes a message of about 2 MiB, because tonic
   reads the body only when it needs the next message. The window also bounds what the receiver
-  holds per stream. `stream_throughput` (an ignored unit test in `src/flight_stream.rs`, run in
+  holds per stream. `stream_throughput` (an ignored unit test in `kernels/flight_stream.rs`, run in
   release) compares both settings; on the development laptop (8 GB of overlap-like batches,
   senders and receiver in one process) the tuned settings raised P = 1 from 0.7 to 0.9 GB/s and
   left P = 4 and 8 at about 0.7 GB/s. `STREAM_BENCH_URL` points the same senders at an external
@@ -759,10 +764,10 @@ mapping; "yes" names the copy and why it is needed. Paths are abbreviated: `kern
 | merge phase 2: glue (`FinalMergeExec`) | `kernels/two_phase_merge.rs:261` | yes | the glued intervals are new rows (merge's result) |
 | result → sink (`ResultSinkExec`, mode A) | `kernels/result_sink.rs:110`, `:250` | no (mode `count`); yes (mode `checksum`) | key columns selected by `Arc`; in mode `count` only their lengths are read. Mode `checksum` turns every key column into per-row codes (`kernels/checksum.rs:67`; chromosomes cast to Utf8 at `:114`, coordinates to `Int64` at `:128`), new vectors per batch |
 | sink → client (mode A) | Ballista shuffle writer, Flight `do_get` | yes (one row per task) | `{rows, checksum}` of each task: 16 bytes per task cross processes |
-| result → stream (`ResultStreamExec`, mode `stream`) | `src/result_stream.rs:153`, `kernels/result_sink.rs:110` | no | all columns renamed to the normalized schema by `Arc` (`RenamedColumns`); the batches are passed to the sender as they come |
-| view columns → sender (mode `stream`) | `src/result_stream.rs:116` (`to_wire_types`) | yes (`Utf8View`, `BinaryView` columns) | cast to `Utf8` / `Binary`: offsets and the bytes of every value are copied. A view column keeps every data buffer of the arrays it was taken from (`take`, `concat_batches`, Parquet pages), which Arrow IPC would send with every batch (1078 instead of 48 bytes per row of overlap fBrain-DS14718 × exons); without them a view still takes 16 bytes per value, a contig name as offset and bytes about 8. Overlap 7-8: 14.75 GB as views, 10.18 GB as offsets and bytes on the wire; the receivers get `Utf8` where the kernels produce `Utf8View` |
-| stream → socket (mode `stream`, sender) | `src/flight_stream.rs:507`, prost `encoding.rs:663` | yes (twice) | `FlightDataEncoder` writes the buffers of every batch into the body of a Flight message (Arrow IPC, uncompressed, split at about 2 MiB); prost then copies the message into tonic's send buffer, which hyper writes to the TCP socket. At most `STREAM_CHANNEL_CAPACITY` (2) batches wait between the operation and the encoder |
-| socket → receiver (mode `stream`, Rust receiver) | `src/flight_stream.rs:230`, tonic `codec/decode.rs:281`, arrow-flight `decode.rs:344` | yes (once or twice) | tonic copies the HTTP/2 frames of a message into its decode buffer; the message body is then wrapped as an Arrow buffer without a copy when it is 64-byte aligned, otherwise copied once more to align it; the batch is counted (or hashed, mode `stream-checksum`) and dropped |
+| result → stream (`ResultStreamExec`, mode `stream`) | `kernels/result_stream.rs`, `kernels/result_sink.rs:110` | no | all columns renamed to the normalized schema by `Arc` (`RenamedColumns`); the batches are passed to the sender as they come |
+| view columns → sender (mode `stream`) | `kernels/result_stream.rs` (`to_wire_types`) | yes (`Utf8View`, `BinaryView` columns) | cast to `Utf8` / `Binary`: offsets and the bytes of every value are copied. A view column keeps every data buffer of the arrays it was taken from (`take`, `concat_batches`, Parquet pages), which Arrow IPC would send with every batch (1078 instead of 48 bytes per row of overlap fBrain-DS14718 × exons); without them a view still takes 16 bytes per value, a contig name as offset and bytes about 8. Overlap 7-8: 14.75 GB as views, 10.18 GB as offsets and bytes on the wire; the receivers get `Utf8` where the kernels produce `Utf8View` |
+| stream → socket (mode `stream`, sender) | `kernels/flight_stream.rs`, prost `encoding.rs:663` | yes (twice) | `FlightDataEncoder` writes the buffers of every batch into the body of a Flight message (Arrow IPC, uncompressed, split at about 2 MiB); prost then copies the message into tonic's send buffer, which hyper writes to the TCP socket. At most `STREAM_CHANNEL_CAPACITY` (2) batches wait between the operation and the encoder |
+| socket → receiver (mode `stream`, Rust receiver) | `kernels/flight_stream.rs`, tonic `codec/decode.rs:281`, arrow-flight `decode.rs:344` | yes (once or twice) | tonic copies the HTTP/2 frames of a message into its decode buffer; the message body is then wrapped as an Arrow buffer without a copy when it is 64-byte aligned, otherwise copied once more to align it; the batch is counted (or hashed, mode `stream-checksum`) and dropped |
 | sink → client (mode `stream`) | Ballista shuffle writer, Flight `do_get` | yes (one row per task) | as in mode A: `{rows, checksum = null}` of each task, after its stream is consumed |
 | result → client (mode `full`) | Ballista shuffle writer, Flight `do_get` | yes | every result row crosses processes (IPC file, then `do_get` with LZ4, [section 7](#7-ballista-55-configuration)) |
 | task plan → executor | `src/dist_provider.rs` (`task_plan_is_small`) | no data | the plan carries paths, schemas, row ranges and the kernel template, about 7 KB ([section 5](#5-no-table-in-the-plan)) |

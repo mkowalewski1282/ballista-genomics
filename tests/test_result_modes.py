@@ -3,8 +3,8 @@ executors, each partition of the last stage returns one row `{rows, checksum}`
 (src/result_sink.rs), and the client adds them up.
 
 Result mode stream (`--result-mode stream-count|stream-checksum`): every partition of the last
-stage sends its batches over Arrow Flight to a receiver (src/result_stream.rs,
-src/flight_stream.rs) - the one built into bench_client, or an external one (`--stream-to`).
+stage sends its batches over Arrow Flight to a receiver (result_stream.rs and flight_stream.rs of
+genomics-interval-kernels) - the one built into bench_client, or an external one (`--stream-to`).
 
 The row count and the checksum must be the same as when the whole result is delivered to the
 client (`--result-mode full`, the default); in modes `count` and `stream-count` the checksum is
@@ -26,6 +26,7 @@ import time
 import pytest
 
 from tests.support.flight_receivers import STREAM_END_MARKER, CountingReceiver, FailingReceiver
+from tests.support.kernels import kernels_dir
 from tests.support.ops import OPS, UNARY_OPS
 from tests.test_ballista_parquet import BALLISTA_DIR, check_result, op_args, run_client
 
@@ -217,5 +218,6 @@ def test_stream_explain_shows_the_stream_sink(parquet_dirs, tmp_path):
 
 
 def test_end_marker_matches_the_sender():
-    source = (BALLISTA_DIR / "src" / "flight_stream.rs").read_text()
+    # The sender is the Flight transport of genomics-interval-kernels (feature `flight`).
+    source = (kernels_dir() / "src" / "flight_stream.rs").read_text()
     assert f'STREAM_END_MARKER: &[u8] = b"{STREAM_END_MARKER.decode()}";' in source
