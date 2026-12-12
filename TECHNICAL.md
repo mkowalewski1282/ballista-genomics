@@ -94,8 +94,8 @@ Module map:
 | `index_file`, `index_lock`, `index_registry` | the index file (mapped, no copy), the build-once lock protocol, the per-process registry |
 | `row_range` | `RowRangeParquetSource`, `row_range_scan`: the probe input in P equal parts of rows |
 | `result_sink` | `ResultSinkExec`: result mode A; `NormalizedColumns`, `RenamedColumns` |
-| `result_stream` | `ResultStreamExec`: result mode stream |
-| `flight_stream` | `send_stream`, `StreamReceiver`: the Flight transport of mode stream |
+| `result_stream` | re-export of the kernels' `ResultStreamExec` (result mode stream) and the tests that need this crate's codec and planning |
+| `flight_stream` | re-export of the kernels' Flight transport of mode stream (`send_stream`, `StreamReceiver`) |
 | `two_phase_merge` | `PartialMergeExec`, `FinalMergeExec`: merge in two phases |
 | `streaming_subtract` | subtract as a stream of df1 over the index of df2 |
 | `logical_codec` | `BioDistLogicalCodec` |
@@ -329,7 +329,7 @@ and runs it: the unchanged `IntervalJoinStream` of the kernel probes batch by ba
 
 Metrics of `IndexedProbeExec`, summed over the tasks of the stage: `index_builds` (1 in mode
 shared, one per executor process in mode local), `index_loads` (processes that mapped an index
-another process built), `index_rows` (rows of the indexed input, counted by the building task) and
+another process built), `index_rows` (rows of the indexed input - for subtract the union intervals - counted by the building task) and
 `index_build_time`; the building task also logs `index_build_ms=<n> index_rows=<n>
 index_bytes=<n>`. The tests `test_overlap_single_stage_one_build`,
 `test_overlap_local_builds_per_executor` and `test_no_shuffle_of_input_data` check this plan.
@@ -364,14 +364,16 @@ ShuffleWriterExec: partitioning: UnknownPartitioning(1), metrics=[output_rows=4,
 
 ### 6.3 subtract
 
-One stage of the indexed probe: df2 is indexed - a COITree of its intervals per chromosome
-with their raw bounds (`build_coitree_from_batches`, no merging) - and df1 is streamed in P equal
-parts (`kernels/streaming_subtract.rs`). For every df1 interval the tree gives the overlapping df2
-intervals (the query narrowed by one under `strict`, as the coverage kernel does), sorted by
-start, and the uncovered fragments are cut with the arithmetic of polars-bio's subtract
+One stage of the indexed probe: df2 is indexed - per chromosome, the union of its intervals,
+sorted and merged with the touching rule of `strict` (`SubtractIndex::from_batches`, kernels
+c50977d; a chromosome with an inverted interval keeps a COITree of its raw bounds) - and df1 is
+streamed in P equal parts (`kernels/streaming_subtract.rs`). For every df1 interval the union
+intervals in its range (two binary searches, the range narrowed by one under `strict`, as the
+coverage kernel does) are walked in order, and the uncovered fragments are cut with the
+arithmetic of polars-bio's subtract
 (`strict`: fragments end at `rs`, the cursor resumes at `re`; weak: `rs - 1` and `re + 1`).
-Empty df2 intervals split df1 as in polars-bio (the tree returns them), df2 intervals may overlap
-each other, extra df1 columns follow their row (`take`), start and end are `Int64`. The tree is on
+Empty df2 intervals split df1 as in polars-bio, df2 intervals may overlap each other (the union
+gives the same fragments as the previous per-row tree query and sort of the raw intervals), extra df1 columns follow their row (`take`), start and end are `Int64`. Coordinates are
 `i32`: a df1 coordinate outside `i32` is a query error (polars-bio's subtract works on `i64`).
 This replaces the vendored `SubtractExec`, whose `KeyPartitioned` inputs forced a hash shuffle of
 both inputs by chromosome and collected each chromosome whole; it is our own code, checked
@@ -616,7 +618,7 @@ values:
 `create_new` and `rename` are atomic in a local file system, so the protocol holds for the
 processes of one host. Several hosts would need an atomic create on shared storage (for example a
 conditional write to object storage); that is not supported. The file is Arrow IPC with one
-section per tree or array (`kernels/index_file.rs`: header `BGIDX001` version 1 with the index kind,
+section per tree or array (`kernels/index_file.rs`: header `BGIDX001` version 2 with the index kind,
 the COITree variant and its node size; buffers aligned to 64 bytes). It is loaded with `mmap`
 and used where it lies: the COITree nodes and the index arrays are borrowed from the mapping
 (`COITree::from_borrowed`, `SliceStorage::borrow`), and the rows of the indexed input are decoded
@@ -638,6 +640,11 @@ and `index_build_time`, visible in `EXPLAIN ANALYZE`.
 
 ## Result delivery (mode stream)
 
+The transport and the node that sends a task's result are in genomics-interval-kernels
+(`flight_stream`, `result_stream`, feature `flight`; paths `kernels/...` below), shared with
+sail-genomics, whose `mapInArrow` tasks send their results with the same code; this crate puts
+`ResultStreamExec` at the top of the last stage and encodes it in its plans.
+
 In mode `full` the last stage ends in Ballista's `ShuffleWriterExec`: the result is written to
 Arrow IPC files on the executors' disks, and the client fetches the partitions one after another
 over Flight `do_get` (LZ4, [section 7](#7-ballista-55-configuration)) once the job is
@@ -657,7 +664,7 @@ ResultStreamExec → {rows, checksum = null} → ShuffleWriterExec → client (P
   (`DistOptions.stream_endpoint`, `src/dist_options.rs`). They travel with the query to the
   scheduler and every executor, and `ResultStreamExec` carries them through the physical codec
   (`src/bio_phys_codec.rs`, tag 10). Mode `stream` without an endpoint is a plan error.
-- **One stream per partition of a task** (`src/result_stream.rs`). Each partition of
+- **One stream per partition of a task** (`kernels/result_stream.rs`). Each partition of
   `ResultStreamExec` opens one `do_put` with the descriptor path `[token as 16 hex digits,
   stream id]`. Ballista hands every task a plan restricted to its own partitions (the task sees
   partition 0 of 1 with `MAX_PARTITIONS_PER_TASK = 1`), and only the shuffle writer above knows
@@ -666,7 +673,7 @@ ResultStreamExec → {rows, checksum = null} → ShuffleWriterExec → client (P
   returns its summary row only after the receiver has answered the `do_put`, which it does after
   consuming the whole stream: when the query ends, every row is counted.
 - **End marker.** A complete stream ends with a message that carries only
-  `STREAM_END_MARKER` in its `app_metadata` (`src/flight_stream.rs:66`). A stream that ends
+  `STREAM_END_MARKER` in its `app_metadata` (`kernels/flight_stream.rs`). A stream that ends
   without it - the operation failed, the task was cancelled - is not a complete partition.
 - **No silent loss or duplication.** The receiver rejects a stream with a foreign token (a stream
   of another run), a second stream with the same id, and a stream without its end marker, and
@@ -681,11 +688,11 @@ ResultStreamExec → {rows, checksum = null} → ShuffleWriterExec → client (P
   not keep up. The receiver holds its window, one message in tonic's buffer and one decoded
   batch, dropped after counting. Neither side buffers the result.
 - **HTTP/2 windows of the built-in receiver** (`ReceiverWindows::TUNED`,
-  `src/flight_stream.rs`): 8 MiB per stream and per connection (every stream has its own
+  `kernels/flight_stream.rs`): 8 MiB per stream and per connection (every stream has its own
   connection) and 1 MiB frames. With hyper's server defaults (1 MiB windows, 16 KiB frames) a
   sender stalls after 1 MiB while the receiver decodes a message of about 2 MiB, because tonic
   reads the body only when it needs the next message. The window also bounds what the receiver
-  holds per stream. `stream_throughput` (an ignored unit test in `src/flight_stream.rs`, run in
+  holds per stream. `stream_throughput` (an ignored unit test in `kernels/flight_stream.rs`, run in
   release) compares both settings; on the development laptop (8 GB of overlap-like batches,
   senders and receiver in one process) the tuned settings raised P = 1 from 0.7 to 0.9 GB/s and
   left P = 4 and 8 at about 0.7 GB/s. `STREAM_BENCH_URL` points the same senders at an external
@@ -741,7 +748,7 @@ mapping; "yes" names the copy and why it is needed. Paths are abbreviated: `kern
 | probe batches → kernel | `kernels/indexed_probe.rs:499`, `:504`, `:542` | no | the kernel's child is the task's probe scan; batches are passed as `Arc`s |
 | indexed input → overlap index (build) | `ranges/physical_planner/joins/interval_join.rs:902` | yes | `build_left_data` concatenates the indexed input into one batch and builds the COITrees from it, as polars-bio does; once per query (`shared`) or per executor (`local`) |
 | indexed input → nearest index (build) | `kernels/indexed_probe.rs:331`, `:308` | yes | one batch of the indexed input (`concat_batches`) and the sorted per-chromosome arrays of `build_nearest_indexes` |
-| indexed input → coverage, count, subtract index (build) | `kernels/indexed_probe.rs:314`, `:322` | yes | `build_coitree_from_batches` copies the intervals into COITree nodes |
+| indexed input → coverage, count, subtract index (build) | `kernels/indexed_probe.rs:314`, `:322` | yes | `build_coitree_from_batches` copies the intervals into COITree nodes (coverage); `SubtractIndex::from_batches` copies them into the union arrays (subtract) |
 | index → index file (write, mode `shared`) | `kernels/index_file.rs:178`, `:188`, `:203` | yes | `node_bytes` and `plain_bytes` copy the nodes and arrays into the IPC buffers, the rows are IPC-encoded; written one section at a time, once per query |
 | index file → index (load, mode `shared`) | `kernels/index_file.rs:334`, `:414`, `:422`, `:428` | no | `mmap` wrapped in one `Buffer` (`from_custom_allocation`); trees, arrays and rows borrowed from it |
 | index → tasks of one process | `kernels/index_registry.rs:69`, `kernels/indexed_probe.rs:511` | no | one `Arc<IndexData>` per kind; `RecordBatch::clone` clones `Arc`s |
@@ -757,10 +764,10 @@ mapping; "yes" names the copy and why it is needed. Paths are abbreviated: `kern
 | merge phase 2: glue (`FinalMergeExec`) | `kernels/two_phase_merge.rs:261` | yes | the glued intervals are new rows (merge's result) |
 | result → sink (`ResultSinkExec`, mode A) | `kernels/result_sink.rs:110`, `:250` | no (mode `count`); yes (mode `checksum`) | key columns selected by `Arc`; in mode `count` only their lengths are read. Mode `checksum` turns every key column into per-row codes (`kernels/checksum.rs:67`; chromosomes cast to Utf8 at `:114`, coordinates to `Int64` at `:128`), new vectors per batch |
 | sink → client (mode A) | Ballista shuffle writer, Flight `do_get` | yes (one row per task) | `{rows, checksum}` of each task: 16 bytes per task cross processes |
-| result → stream (`ResultStreamExec`, mode `stream`) | `src/result_stream.rs:153`, `kernels/result_sink.rs:110` | no | all columns renamed to the normalized schema by `Arc` (`RenamedColumns`); the batches are passed to the sender as they come |
-| view columns → sender (mode `stream`) | `src/result_stream.rs:116` (`to_wire_types`) | yes (`Utf8View`, `BinaryView` columns) | cast to `Utf8` / `Binary`: offsets and the bytes of every value are copied. A view column keeps every data buffer of the arrays it was taken from (`take`, `concat_batches`, Parquet pages), which Arrow IPC would send with every batch (1078 instead of 48 bytes per row of overlap fBrain-DS14718 × exons); without them a view still takes 16 bytes per value, a contig name as offset and bytes about 8. Overlap 7-8: 14.75 GB as views, 10.18 GB as offsets and bytes on the wire; the receivers get `Utf8` where the kernels produce `Utf8View` |
-| stream → socket (mode `stream`, sender) | `src/flight_stream.rs:507`, prost `encoding.rs:663` | yes (twice) | `FlightDataEncoder` writes the buffers of every batch into the body of a Flight message (Arrow IPC, uncompressed, split at about 2 MiB); prost then copies the message into tonic's send buffer, which hyper writes to the TCP socket. At most `STREAM_CHANNEL_CAPACITY` (2) batches wait between the operation and the encoder |
-| socket → receiver (mode `stream`, Rust receiver) | `src/flight_stream.rs:230`, tonic `codec/decode.rs:281`, arrow-flight `decode.rs:344` | yes (once or twice) | tonic copies the HTTP/2 frames of a message into its decode buffer; the message body is then wrapped as an Arrow buffer without a copy when it is 64-byte aligned, otherwise copied once more to align it; the batch is counted (or hashed, mode `stream-checksum`) and dropped |
+| result → stream (`ResultStreamExec`, mode `stream`) | `kernels/result_stream.rs`, `kernels/result_sink.rs:110` | no | all columns renamed to the normalized schema by `Arc` (`RenamedColumns`); the batches are passed to the sender as they come |
+| view columns → sender (mode `stream`) | `kernels/result_stream.rs` (`to_wire_types`) | yes (`Utf8View`, `BinaryView` columns) | cast to `Utf8` / `Binary`: offsets and the bytes of every value are copied. A view column keeps every data buffer of the arrays it was taken from (`take`, `concat_batches`, Parquet pages), which Arrow IPC would send with every batch (1078 instead of 48 bytes per row of overlap fBrain-DS14718 × exons); without them a view still takes 16 bytes per value, a contig name as offset and bytes about 8. Overlap 7-8: 14.75 GB as views, 10.18 GB as offsets and bytes on the wire; the receivers get `Utf8` where the kernels produce `Utf8View` |
+| stream → socket (mode `stream`, sender) | `kernels/flight_stream.rs`, prost `encoding.rs:663` | yes (twice) | `FlightDataEncoder` writes the buffers of every batch into the body of a Flight message (Arrow IPC, uncompressed, split at about 2 MiB); prost then copies the message into tonic's send buffer, which hyper writes to the TCP socket. At most `STREAM_CHANNEL_CAPACITY` (2) batches wait between the operation and the encoder |
+| socket → receiver (mode `stream`, Rust receiver) | `kernels/flight_stream.rs`, tonic `codec/decode.rs:281`, arrow-flight `decode.rs:344` | yes (once or twice) | tonic copies the HTTP/2 frames of a message into its decode buffer; the message body is then wrapped as an Arrow buffer without a copy when it is 64-byte aligned, otherwise copied once more to align it; the batch is counted (or hashed, mode `stream-checksum`) and dropped |
 | sink → client (mode `stream`) | Ballista shuffle writer, Flight `do_get` | yes (one row per task) | as in mode A: `{rows, checksum = null}` of each task, after its stream is consumed |
 | result → client (mode `full`) | Ballista shuffle writer, Flight `do_get` | yes | every result row crosses processes (IPC file, then `do_get` with LZ4, [section 7](#7-ballista-55-configuration)) |
 | task plan → executor | `src/dist_provider.rs` (`task_plan_is_small`) | no data | the plan carries paths, schemas, row ranges and the kernel template, about 7 KB ([section 5](#5-no-table-in-the-plan)) |

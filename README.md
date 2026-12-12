@@ -41,10 +41,11 @@ a plan shape for a cluster:
   task reduces its result to one row `{rows, checksum}` (`ResultSinkExec`), so the measured time
   covers the computation, not the transfer of the result to the client. Mode `full` returns the
   rows.
-- **Result mode stream** (`src/result_stream.rs`, `src/flight_stream.rs`, `bench_client
-  --result-mode stream-count|stream-checksum`): each task sends its result over Arrow Flight to a
-  receiver of the client while it is computed (`ResultStreamExec`, `do_put`, uncompressed, no
-  disk), so the measured time covers the computation and the delivery of every row.
+- **Result mode stream** (`bench_client --result-mode stream-count|stream-checksum`; the
+  transport and `ResultStreamExec` are in genomics-interval-kernels, feature `flight`, shared with
+  sail-genomics): each task sends its result over Arrow Flight to a receiver of the client while it
+  is computed (`do_put`, uncompressed, no disk), so the measured time covers the computation and
+  the delivery of every row.
 - **SQL table functions** `dist_overlap`, `dist_nearest`, `dist_coverage`, `dist_merge` and
   `dist_subtract` (`src/dist_udtf.rs`), registered in the client session, and
   **`DistBioProvider`** (`src/dist_provider.rs`), a `TableProvider` that keeps the query
@@ -391,7 +392,7 @@ with its `bench/data/download.py`. The operator names are as they appear in the 
 | overlap | `IndexedProbeExec: op=overlap, indexed=df1` | The smaller input (`exons`, by the row counts in the Parquet footers) is indexed once (`index_builds=1, index_loads=1`, `index_rows` = 438.7 K); each task streams its equal part of `ex-anno` (`rows_per_partition=[597144, 597141]`) through the vendored `IntervalJoinExec` against the shared index. `BIO_OVERLAP_INDEX_SIDE=right` always indexes df2, as polars-bio. | 1 (2) | the index file (mapped), one result row per task |
 | nearest | `IndexedProbeExec: op=nearest` | `ex-anno` indexed once (`index_rows` = 1.19 M); each task streams its part of `exons` (`[219347, 219347]`) through `NearestExec`. | 1 (2) | the index file, one result row per task |
 | coverage | `IndexedProbeExec: op=coverage` | `ex-anno` indexed once as merged COITrees (`index_rows` = 308.6 K); each task streams its part of `exons` through `CountOverlapsExec`. | 1 (2) | the index file, one result row per task |
-| subtract | `IndexedProbeExec: op=subtract` | `ex-anno` indexed once (raw bounds, `index_rows` = 1.19 M); each task streams its part of `exons` and cuts every row by the intervals it overlaps (`streaming_subtract.rs`). | 1 (2) | the index file, one result row per task |
+| subtract | `IndexedProbeExec: op=subtract` | `ex-anno` indexed once (the union of its intervals since kernels c50977d, `index_rows` = union intervals); each task streams its part of `exons` and cuts every row by the intervals it overlaps (`streaming_subtract.rs`). | 1 (2) | the index file, one result row per task |
 | merge | `PartialMergeExec`, `FinalMergeExec` | Each task merges its equal part of `ex-anno` (`[597144, 597141]`, 468.0 K partial intervals in all); one task reads them sorted (`SortPreservingMergeExec` ← `RangeShuffleReaderExec`) and glues the seams (308.9 K intervals). | 2: partial merge (2); final merge (1) | the partial results (shuffle), one result row |
 
 In result mode A every task ends in `ResultSinkExec` (`{rows, checksum}`), so the last stage

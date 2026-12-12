@@ -4,7 +4,7 @@
 external receiver: every task of the last stage opens one `do_put` to URL with the descriptor path
 `[token as 16 hex digits, stream id]` (the stream id names the task attempt and the partition
 within the task) and ends a complete stream with a message that carries only `STREAM_END_MARKER`
-as its `app_metadata` (src/flight_stream.rs).
+as its `app_metadata` (src/flight_stream.rs of genomics-interval-kernels).
 
 A pyarrow Flight server serves from its construction; `shutdown()` stops it.
 """
