@@ -39,7 +39,7 @@ pub const DEFAULT_INDEX_SUBDIR: &str = ".bio_index";
 pub use genomics_interval_kernels::flight_stream::{ReceiveMode, StreamEndpoint, STREAM_URL_SCHEME};
 
 /// The `--result-mode` values of `bench_client`: `full`, `count`, `checksum`, and
-/// `stream-count` / `stream-checksum` (mode `stream` with the receiver's mode).
+/// `stream-count` / `stream-checksum` (mode `stream` with the receiver's mode), and `parquet`.
 pub fn result_mode_from_cli(s: &str) -> Option<(ResultMode, Option<ReceiveMode>)> {
     Some(match s {
         "full" => (ResultMode::Full, None),
@@ -47,6 +47,7 @@ pub fn result_mode_from_cli(s: &str) -> Option<(ResultMode, Option<ReceiveMode>)
         "checksum" => (ResultMode::Checksum, None),
         "stream-count" => (ResultMode::Stream, Some(ReceiveMode::Count)),
         "stream-checksum" => (ResultMode::Stream, Some(ReceiveMode::Checksum)),
+        "parquet" => (ResultMode::Parquet, None),
         _ => return None,
     })
 }
@@ -58,7 +59,7 @@ pub trait OptionTag: Sized {
 
 impl OptionTag for ResultMode {
     fn from_tag(tag: u8) -> Result<Self> {
-        [ResultMode::Full, ResultMode::Count, ResultMode::Checksum, ResultMode::Stream]
+        [ResultMode::Full, ResultMode::Count, ResultMode::Checksum, ResultMode::Stream, ResultMode::Parquet]
             .get(tag as usize)
             .copied()
             .ok_or_else(|| bad_tag("result mode", tag))
@@ -98,6 +99,9 @@ pub struct DistOptions {
     pub index_dir: PathBuf,
     /// Mode `stream` only: where the last stage sends the result.
     pub stream_endpoint: Option<StreamEndpoint>,
+    /// Mode `parquet` only: the directory every task of the last stage writes its file into
+    /// (absolute: the executors run in other working directories).
+    pub parquet_dir: Option<PathBuf>,
 }
 
 impl DistOptions {
@@ -139,6 +143,7 @@ impl DistOptions {
             overlap_side,
             index_dir,
             stream_endpoint: None,
+            parquet_dir: None,
         })
     }
 
@@ -167,8 +172,32 @@ impl DistOptions {
         self
     }
 
-    /// Mode `stream` needs a `grpc://` endpoint, and only mode `stream` may carry one.
+    pub fn with_parquet_dir(mut self, dir: PathBuf) -> Self {
+        self.parquet_dir = Some(dir);
+        self
+    }
+
+    /// Mode `stream` needs a `grpc://` endpoint, and only mode `stream` may carry one; mode
+    /// `parquet` needs an absolute directory, and only mode `parquet` may carry one.
     pub fn validate(&self) -> Result<()> {
+        match (self.result_mode, &self.parquet_dir) {
+            (ResultMode::Parquet, None) => {
+                return Err(DataFusionError::Plan("result mode parquet needs the parquet directory".into()));
+            }
+            (ResultMode::Parquet, Some(dir)) if !dir.is_absolute() => {
+                return Err(DataFusionError::Plan(format!(
+                    "parquet directory: expected an absolute path, got {}",
+                    dir.display()
+                )));
+            }
+            (ResultMode::Parquet, Some(_)) | (_, None) => {}
+            (mode, Some(_)) => {
+                return Err(DataFusionError::Plan(format!(
+                    "a parquet directory is only used in result mode parquet, not {}",
+                    mode.as_str()
+                )));
+            }
+        }
         match (self.result_mode, &self.stream_endpoint) {
             (ResultMode::Stream, None) => Err(DataFusionError::Plan(
                 "result mode stream needs the client's stream endpoint".into(),
@@ -198,6 +227,10 @@ impl DistOptions {
             write_str(buf, &endpoint.url);
             write_u64(buf, endpoint.token);
         }
+        write_bool(buf, self.parquet_dir.is_some());
+        if let Some(dir) = &self.parquet_dir {
+            write_str(buf, &dir.to_string_lossy());
+        }
     }
 
     pub fn decode(buf: &[u8], pos: &mut usize) -> Result<Self> {
@@ -216,6 +249,7 @@ impl DistOptions {
             } else {
                 None
             },
+            parquet_dir: if read_bool(buf, pos)? { Some(PathBuf::from(read_str(buf, pos)?)) } else { None },
         })
     }
 }
@@ -291,6 +325,7 @@ mod tests {
             result_mode_from_cli("stream-checksum"),
             Some((ResultMode::Stream, Some(ReceiveMode::Checksum)))
         );
+        assert_eq!(result_mode_from_cli("parquet"), Some((ResultMode::Parquet, None)));
         assert_eq!(result_mode_from_cli("stream"), None);
         assert_eq!(result_mode_from_cli("rows"), None);
     }
@@ -316,6 +351,49 @@ mod tests {
         assert_eq!(DistOptions::decode(&buf, &mut pos).unwrap(), o);
         assert_eq!(pos, buf.len());
         assert!(o.validate().is_ok());
+    }
+
+    #[test]
+    fn parquet_mode_and_dir_round_trip() {
+        let o = DistOptions::from_lookup(|_| None)
+            .unwrap()
+            .with_result_mode(ResultMode::Parquet)
+            .with_parquet_dir(PathBuf::from("/tmp/bench output/run"));
+        let mut buf = Vec::new();
+        o.encode(&mut buf);
+        let mut pos = 0;
+        assert_eq!(DistOptions::decode(&buf, &mut pos).unwrap(), o);
+        assert_eq!(pos, buf.len());
+        assert!(o.validate().is_ok());
+    }
+
+    #[test]
+    fn parquet_mode_without_dir_is_a_plan_error() {
+        let o = DistOptions::from_lookup(|_| None).unwrap().with_result_mode(ResultMode::Parquet);
+        let err = o.validate().unwrap_err();
+        assert!(matches!(err, DataFusionError::Plan(_)), "{err}");
+        assert!(err.to_string().contains("parquet directory"), "{err}");
+    }
+
+    #[test]
+    fn relative_parquet_dir_is_a_plan_error() {
+        // Every executor resolves the path in its own working directory.
+        let o = DistOptions::from_lookup(|_| None)
+            .unwrap()
+            .with_result_mode(ResultMode::Parquet)
+            .with_parquet_dir(PathBuf::from("out/run"));
+        let err = o.validate().unwrap_err();
+        assert!(err.to_string().contains("absolute"), "{err}");
+    }
+
+    #[test]
+    fn parquet_dir_outside_parquet_mode_is_a_plan_error() {
+        let o = DistOptions::from_lookup(|_| None)
+            .unwrap()
+            .with_result_mode(ResultMode::Count)
+            .with_parquet_dir(PathBuf::from("/tmp/out"));
+        let err = o.validate().unwrap_err();
+        assert!(err.to_string().contains("only used in result mode parquet"), "{err}");
     }
 
     #[test]

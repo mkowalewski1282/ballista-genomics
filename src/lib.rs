@@ -19,6 +19,7 @@
 //! - `dist_provider`   - `DistBioProvider`: a TableProvider planning an operation with the kernels
 //! - `logical_codec`   - `BioDistLogicalCodec`: provider serialization (client -> scheduler)
 //! - `physical_codec`  - `IntervalJoinPhysicalCodec`: IntervalJoinExec serialization
+//! - `result_parquet`  - `ResultParquetExec`: result mode parquet (every task writes its part to a Parquet file)
 //! - `result_stream`   - `ResultStreamExec`: result mode stream (the result sent to the client over Flight)
 //! - `row_range`       - equal split of the probe input into row ranges (`RowRangeParquetSource`, `RowRangeProbe`)
 //! - `dist_udtf`       - registration of the operations as SQL table functions
@@ -39,6 +40,7 @@ pub mod dist_udtf;
 pub use genomics_interval_kernels::flight_stream;
 pub mod logical_codec;
 pub mod physical_codec;
+pub mod result_parquet;
 pub mod result_stream;
 pub mod row_range;
 pub mod runner;

@@ -46,6 +46,11 @@ a plan shape for a cluster:
   sail-genomics): each task sends its result over Arrow Flight to a receiver of the client while it
   is computed (`do_put`, uncompressed, no disk), so the measured time covers the computation and
   the delivery of every row.
+- **Result mode parquet** (`bench_client --result-mode parquet --parquet-dir DIR`;
+  `ResultParquetExec` is in genomics-interval-kernels, shared with sail-genomics): each task writes
+  its result to its own Parquet file in `DIR` (snappy, row groups of 1,048,576 rows) and returns
+  one row `{rows, null}`, so the measured time covers the computation and the writing of every
+  row, up to the closed files; `sync` after the clock reports the time to the disk.
 - **SQL table functions** `dist_overlap`, `dist_nearest`, `dist_coverage`, `dist_merge` and
   `dist_subtract` (`src/dist_udtf.rs`), registered in the client session, and
   **`DistBioProvider`** (`src/dist_provider.rs`), a `TableProvider` that keeps the query
@@ -515,6 +520,7 @@ result reaches the client:
 | `full` (default) | every row to the client (Ballista's shuffle files and `do_get`), held in memory | of the received rows |
 | `count`, `checksum` | result mode A: every task reduces its result to one row `{rows, checksum}` | sums of the tasks' rows; `checksum` `null` in `count` |
 | `stream-count`, `stream-checksum` | mode stream: every task sends its rows over Flight to a receiver while they are computed | of the received rows, checked against the tasks' rows; `checksum` `null` in `stream-count` |
+| `parquet` | mode parquet: every task writes its rows to its own file `part-<task>-<partition>.parquet` in `--parquet-dir` (an existing, empty directory) | sum of the tasks' rows; `checksum` `null`; `extra.sync_s` - the time of `sync` after the clock |
 
 In mode stream the receiver is built into `bench_client`, unless `--stream-to grpc://HOST:PORT
 --stream-token HEX` names an external one (both or neither): then `rows` is the tasks' sum,

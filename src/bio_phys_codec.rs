@@ -1,8 +1,9 @@
 //! A `PhysicalExtensionCodec` for the nodes of the operations - from genomics-interval-kernels
 //! `IndexedProbeExec` (`indexed_probe.rs`), `PartialMergeExec` and `FinalMergeExec`
 //! (`two_phase_merge.rs`) and the result sink of result mode A (`ResultSinkExec`,
-//! `result_sink.rs`); from this crate the result stream of mode stream (`ResultStreamExec`,
-//! `result_stream.rs`) - and for the probe scan
+//! `result_sink.rs`), the result stream of mode stream (`ResultStreamExec`, `result_stream.rs`)
+//! and the Parquet writer of mode parquet (`ResultParquetExec`, `result_parquet.rs`) - and for the
+//! probe scan
 //! with row ranges (`DataSourceExec` with `RowRangeParquetSource`, `row_range.rs`).
 //!
 //! A separate codec, not an extension of `physical_codec.rs`, deliberately: that one is
@@ -44,6 +45,7 @@ use genomics_interval_kernels::indexed_probe::{IndexedProbeExec, ProbeOp};
 use genomics_interval_kernels::two_phase_merge::{FinalMergeExec, PartialMergeExec};
 use crate::dist_options::StreamEndpoint;
 use genomics_interval_kernels::result_sink::{NormalizedColumns, ResultSinkExec};
+use crate::result_parquet::ResultParquetExec;
 use crate::result_stream::ResultStreamExec;
 use crate::row_range::{with_row_range, FileRowRange, RowRangeParquetSource};
 
@@ -59,6 +61,7 @@ const TAG_INDEXED_PROBE: u8 = 7;
 const TAG_PARTIAL_MERGE: u8 = 8;
 const TAG_FINAL_MERGE: u8 = 9;
 const TAG_RESULT_STREAM: u8 = 10;
+const TAG_RESULT_PARQUET: u8 = 11;
 
 #[derive(Debug)]
 pub struct BioRangesPhysicalCodec {
@@ -249,6 +252,33 @@ fn decode_result_stream(
     Ok(Arc::new(ResultStreamExec::try_new(input, op, columns, endpoint)?))
 }
 
+/// `ResultParquetExec` (`result_parquet.rs`): the operation, the normalized columns and the
+/// directory the tasks write their files into.
+fn encode_result_parquet(node: &ResultParquetExec, buf: &mut Vec<u8>) {
+    write_magic(buf, BIO_PHYS_MAGIC);
+    write_u8(buf, TAG_RESULT_PARQUET);
+    write_u8(buf, node.op().tag());
+    write_normalized_columns(buf, node.columns());
+    write_str(buf, &node.dir().to_string_lossy());
+}
+
+fn decode_result_parquet(
+    buf: &[u8],
+    pos: &mut usize,
+    inputs: &[Arc<dyn ExecutionPlan>],
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let tag = read_u8(buf, pos)?;
+    let op = DistOp::from_tag(tag)
+        .ok_or_else(|| DataFusionError::Internal(format!("ResultParquetExec: invalid operation tag {tag}")))?;
+    let columns = read_normalized_columns(buf, pos)?;
+    let dir = std::path::PathBuf::from(read_str(buf, pos)?);
+    let input = inputs
+        .first()
+        .ok_or_else(|| DataFusionError::Internal("ResultParquetExec: missing input".into()))?
+        .clone();
+    Ok(Arc::new(ResultParquetExec::try_new(input, op, columns, dir)?))
+}
+
 fn decode_result_sink(
     buf: &[u8],
     pos: &mut usize,
@@ -379,6 +409,10 @@ impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
             encode_result_stream(stream, buf);
             return Ok(());
         }
+        if let Some(parquet) = node.downcast_ref::<ResultParquetExec>() {
+            encode_result_parquet(parquet, buf);
+            return Ok(());
+        }
         if let Some((config, source)) = row_range_scan_parts(&node) {
             return encode_row_range_scan(config, source, buf);
         }
@@ -402,6 +436,7 @@ impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
             TAG_ROW_RANGE_SCAN => decode_row_range_scan(buf, &mut pos, registry),
             TAG_RESULT_SINK => decode_result_sink(buf, &mut pos, inputs),
             TAG_RESULT_STREAM => decode_result_stream(buf, &mut pos, inputs),
+            TAG_RESULT_PARQUET => decode_result_parquet(buf, &mut pos, inputs),
             TAG_INDEXED_PROBE => decode_indexed_probe(self, buf, &mut pos, inputs, registry),
             other => Err(DataFusionError::Internal(format!(
                 "BioRangesPhysicalCodec: unknown operation tag {other}"
