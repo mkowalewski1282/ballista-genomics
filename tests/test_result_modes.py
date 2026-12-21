@@ -235,8 +235,9 @@ def test_parquet_mode_writes_the_whole_result(op, parquet_dirs, tmp_path):
     out.mkdir()
     r = report([*args, "--result-mode", "parquet", "--parquet-dir", str(out)])
     files = sorted(out.glob("*.parquet"))
-    assert files
-    assert len({f.name for f in files}) == len(files)
+    # One file per partition of the last stage: the BIO_TARGET_PARTITIONS (4) parts of the probe
+    # input, one task for merge's final phase.
+    assert len(files) == (1 if op in UNARY_OPS else 4), [f.name for f in files]
     df = pl.read_parquet(files)
     assert r["rows"] == checksum["rows"] == df.height
     assert tuple(df.columns) == OUTPUT_COLUMNS[op]

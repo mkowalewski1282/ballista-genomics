@@ -31,7 +31,12 @@
 //! `rows` is the tasks' sum, `checksum` is `null` and the timing ends with the query; the external
 //! receiver keeps its own clock from `extra.t_submit_unix` (wall-clock seconds when the query
 //! is sent) to its last batch, and checks its rows against `rows`. `extra.receiver` is `rust` or
-//! `external`; `extra.t_done_unix` is the wall-clock end of the query. Cluster mode as in `dist_ops`:
+//! `external`; `extra.t_done_unix` is the wall-clock end of the query. `--result-mode parquet
+//! --parquet-dir DIR` is mode `parquet`: every partition of the last stage writes its result to its
+//! own Parquet file in DIR (an existing, empty directory; `result_parquet.rs`) and returns one
+//! row with its row count; the timing ends with the last of these rows (every file closed), then
+//! `sync` writes the files to the disk and its time is `extra.sync_s`; `checksum` is `null`.
+//! Cluster mode as in `dist_ops`:
 //! `BALLISTA_SCHEDULER_URL` -> an external scheduler, unset -> in-process standalone.
 //! `--output` additionally writes the result to Parquet (correctness tests).
 //!
@@ -531,7 +536,8 @@ async fn run_stream(
 /// An extra, unmeasured run: the EXPLAIN ANALYZE plan with operator metrics, written to a
 /// file. Returns the number of bytes written. In result mode A the plan includes the sink; in
 /// mode stream the plan's tasks send their result, to the built-in receiver unless `--stream-to`
-/// names one (the received rows are not checked: the run is not measured).
+/// names one (the received rows are not checked: the run is not measured); in mode parquet they
+/// write a full set of result files into `--parquet-dir`, which is not empty afterwards.
 async fn explain(
     scenario: &Scenario,
     file: &str,
