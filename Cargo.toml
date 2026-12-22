@@ -19,29 +19,23 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing = "0.1"
 datafusion = "=55.2.0"
 datafusion-proto = "55"
-# The `Morselizer` type of the probe scan's file source (row_range.rs): not re-exported by
-# `datafusion`. The same version and no extra features as the copy `datafusion` already builds,
-# so the dependency adds nothing to the build.
-datafusion-datasource = { version = "=55.2.0", default-features = false }
 # The engine-independent kernels, index and planning (and the vendored interval crates with
-# their patches), shared with sail-genomics: https://github.com/mkowalewski1282/genomics-interval-kernels
+# their patches), shared with sail-genomics, and the layer of the engines built on DataFusion
+# plans (feature `distributed`), shared with datafusion-distributed-genomics:
+# https://github.com/mkowalewski1282/genomics-interval-kernels
 # A local checkout is used only through an explicit `cargo --config <file>` with a `[patch]`
 # section (README of genomics-interval-kernels), never through a committed file.
 # The same rev as in [dev-dependencies] (keep both in sync).
-genomics-interval-kernels = { git = "https://github.com/mkowalewski1282/genomics-interval-kernels", rev = "6a2db1d505dcd06101a9a9e3137c0fcecd2e7ffb", features = ["flight"] }
+genomics-interval-kernels = { git = "https://github.com/mkowalewski1282/genomics-interval-kernels", rev = "6a2db1d505dcd06101a9a9e3137c0fcecd2e7ffb", features = ["distributed"] }
 
 tokio = { version = "1", features = ["full"] }
-async-trait = "0.1"
-prost = "0.14"
-# bench_client: streaming consumption of the result (StreamExt); version taken from Cargo.lock.
-futures = "0.3"
 
 [dev-dependencies]
 # Temporary directories in the unit tests; version taken from Cargo.lock.
 tempfile = "3.27"
 # The helpers of the unit tests (random interval batches, a Parquet directory).
 # The same rev as in [dependencies] (keep both in sync).
-genomics-interval-kernels = { git = "https://github.com/mkowalewski1282/genomics-interval-kernels", rev = "6a2db1d505dcd06101a9a9e3137c0fcecd2e7ffb", features = ["test-util", "flight"] }
+genomics-interval-kernels = { git = "https://github.com/mkowalewski1282/genomics-interval-kernels", rev = "6a2db1d505dcd06101a9a9e3137c0fcecd2e7ffb", features = ["test-util", "distributed"] }
 
 # The development machine has only 3.5GB of RAM - linking these binaries (Ballista
 # scheduler + executor + all of DataFusion + bio-function-ranges) with full debug info

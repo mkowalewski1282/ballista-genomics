@@ -22,6 +22,7 @@ use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 
 use crate::bio_phys_codec::BioRangesPhysicalCodec;
 use crate::logical_codec::BioDistLogicalCodec;
+use crate::physical_codec::IntervalJoinPhysicalCodec;
 use crate::runner::{bio_session_config, grpc_max_message_bytes};
 
 /// The logical-plan codec (client -> scheduler).
@@ -29,10 +30,11 @@ pub fn bio_logical_codec() -> Arc<dyn LogicalExtensionCodec> {
     Arc::new(BioDistLogicalCodec::default())
 }
 
-/// The physical-plan codec (scheduler -> executor). Delegates to
-/// `IntervalJoinPhysicalCodec`, which delegates to Ballista's default codec.
+/// The physical-plan codec (scheduler -> executor): the nodes of the operations. Delegates to
+/// `IntervalJoinPhysicalCodec`, which delegates to Ballista's default codec (its shuffle nodes).
 pub fn bio_physical_codec() -> Arc<dyn PhysicalExtensionCodec> {
-    Arc::new(BioRangesPhysicalCodec::default())
+    let ballista = SessionConfig::new().ballista_physical_extension_codec();
+    Arc::new(BioRangesPhysicalCodec::new(Arc::new(IntervalJoinPhysicalCodec::new(ballista))))
 }
 
 /// Ballista's adaptive query planner (AQE, `ballista.planner.adaptive.enabled`), set
@@ -104,4 +106,30 @@ pub fn bio_ballista_config() -> SessionConfig {
 /// state for `IntervalJoinPhysicalOptimizationRule` to work at all.
 pub fn bio_session_state(config: SessionConfig) -> Result<SessionState> {
     Ok(DFSessionContext::new_with_bio(config).state())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ballista_core::execution_plans::UnresolvedShuffleExec;
+    use datafusion::arrow::datatypes::Schema;
+    use datafusion::physical_plan::{ExecutionPlan, Partitioning};
+    use datafusion_proto::physical_plan::AsExecutionPlan;
+    use datafusion_proto::protobuf::PhysicalPlanNode;
+
+    /// The codec of the cluster knows Ballista's own nodes (they are at the end of its chain), not
+    /// only the nodes of the operations.
+    #[test]
+    fn cluster_codec_round_trips_a_shuffle_node() {
+        let node: Arc<dyn ExecutionPlan> = Arc::new(UnresolvedShuffleExec::new(
+            7,
+            Arc::new(Schema::empty()),
+            Partitioning::UnknownPartitioning(3),
+        ));
+        let codec = bio_physical_codec();
+        let proto = PhysicalPlanNode::try_from_physical_plan(node, codec.as_ref()).unwrap();
+        let ctx = DFSessionContext::new().task_ctx();
+        let decoded = proto.try_into_physical_plan(&ctx, codec.as_ref()).unwrap();
+        assert_eq!(decoded.downcast_ref::<UnresolvedShuffleExec>().unwrap().stage_id, 7);
+    }
 }

@@ -6,9 +6,9 @@ The five genomic interval operations of [polars-bio](https://github.com/biodatag
 algorithm crate polars-bio is built on,
 [`datafusion-bio-function-ranges`](https://github.com/biodatageeks/datafusion-bio-functions).
 Ballista and DataFusion are used as released. The engine-independent part - the kernels, the
-index built once per query, the planning of an operation, result mode A - lives in
-[genomics-interval-kernels](https://github.com/mkowalewski1282/genomics-interval-kernels), which sail-genomics uses too, so both engines run the same
-code. There the algorithm crate and `coitrees` are vendored with visibility patches and four
+index built once per query, the planning of an operation, the codecs, the result modes - lives in
+[genomics-interval-kernels](https://github.com/mkowalewski1282/genomics-interval-kernels), which datafusion-distributed-genomics and sail-genomics use too,
+so the engines run the same code. There the algorithm crate and `coitrees` are vendored with visibility patches and four
 marked logic patches ([`vendor/PATCH.md`](https://github.com/mkowalewski1282/genomics-interval-kernels/blob/main/vendor/PATCH.md), section "LOGIC PATCHES (not
 visibility-only)"); this repository depends on a pinned commit of it (`Cargo.toml`, `rev`).
 
@@ -23,13 +23,15 @@ DataFusion `TableProvider` whose physical plan contains a custom node (`Interval
 produced by the crate's optimizer rule for overlap; `MergeExec`, `SubtractExec`, `NearestExec`,
 `CountOverlapsExec`, built directly in `scan()`). Ballista can run such a plan on a cluster only
 if it can serialize it twice: the logical plan from the client to the scheduler, and every
-stage's physical plan from the scheduler to the executors. This crate adds the serialization and
-a plan shape for a cluster:
+stage's physical plan from the scheduler to the executors. The serialization and a plan shape for
+a cluster are in genomics-interval-kernels (`distributed/` below is its `src/distributed/`, shared
+with datafusion-distributed-genomics); this crate adds what is Ballista's - the logical codec, the
+cluster's configuration and the binaries:
 
 - **One index per query, equal parts of the other input.** Overlap, nearest, coverage and
   subtract run in one stage of P tasks (`IndexedProbeExec` of genomics-interval-kernels,
   planned by its `plan_operation`). Each task
-  reads one of P equal row ranges of the probe input (`src/row_range.rs`) and streams it through
+  reads one of P equal row ranges of the probe input (`distributed/row_range.rs`) and streams it through
   the vendored kernel against an index of the whole other input. The index is built once per
   query and mapped by every executor (`BIO_INDEX_MODE=shared`, a lock file in `BIO_INDEX_DIR`,
   `index_lock.rs`, `index_file.rs` of genomics-interval-kernels) or built once per executor process
@@ -52,13 +54,13 @@ a plan shape for a cluster:
   one row `{rows, null}`, so the measured time covers the computation and the writing of every
   row, up to the closed files; `sync` after the clock reports the time to the disk.
 - **SQL table functions** `dist_overlap`, `dist_nearest`, `dist_coverage`, `dist_merge` and
-  `dist_subtract` (`src/dist_udtf.rs`), registered in the client session, and
-  **`DistBioProvider`** (`src/dist_provider.rs`), a `TableProvider` that keeps the query
-  (`DistQuery`: the operation's arguments and the options, `src/dist_payload.rs`,
-  `src/dist_options.rs`) so the plan can be rebuilt on the other side of the network.
+  `dist_subtract` (`distributed/dist_udtf.rs`), registered in the client session, and
+  **`DistBioProvider`** (`distributed/dist_provider.rs`), a `TableProvider` that keeps the query
+  (`DistQuery`: the operation's arguments and the options, `distributed/dist_payload.rs`,
+  `distributed/dist_options.rs`) so the plan can be rebuilt on the other side of the network.
 - **A logical codec**, `BioDistLogicalCodec` (`src/logical_codec.rs`, client to scheduler), and
-  **physical codecs**, `BioRangesPhysicalCodec` (`src/bio_phys_codec.rs`; the nodes above and
-  the row-range scan) delegating to `IntervalJoinPhysicalCodec` (`src/physical_codec.rs`; the
+  **physical codecs**, `BioRangesPhysicalCodec` (`distributed/bio_phys_codec.rs`; the nodes above and
+  the row-range scan) delegating to `IntervalJoinPhysicalCodec` (`distributed/physical_codec.rs`; the
   overlap kernel template), which delegates to Ballista's default codec (scheduler to
   executors).
 - **One session configuration for every process** (`src/cluster.rs`): codecs, the bio planner

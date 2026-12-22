@@ -5,8 +5,11 @@ subtract) on Apache Ballista **55.0.0** with DataFusion **55.2.0**. The operatio
 come from `datafusion-bio-function-ranges` **v0.25.0**, the algorithm crate polars-bio is built on
 (polars-bio 0.37 uses v0.24.0 with the same interval algorithms; v0.25.0 ports it to
 DataFusion 55). The engine-independent code - the nodes, the index, the planning of an operation,
-the result sink of mode A, the checksum - is in [genomics-interval-kernels](https://github.com/mkowalewski1282/genomics-interval-kernels), a git
-dependency at a pinned commit that sail-genomics uses too; there the crate is vendored with
+the result nodes, the checksum - is in [genomics-interval-kernels](https://github.com/mkowalewski1282/genomics-interval-kernels), a git
+dependency at a pinned commit that sail-genomics uses too, and so is the layer shared with
+datafusion-distributed-genomics (`kernels/distributed/`: the options of a query, the table
+functions, the split of the probe input, the codecs of the nodes, the parts of the benchmark
+client); there the crate is vendored with
 visibility patches and four marked logic patches, as is `coitrees` 0.4.0 (its `vendor/PATCH.md`,
 [section 9](#9-the-vendored-algorithm-crate)). In this document `kernels/` = `src/` of
 genomics-interval-kernels and `vendor/` = its `vendor/`. Neither Ballista nor DataFusion is
@@ -50,7 +53,7 @@ starts a scheduler and one executor inside the client process and hands them the
 session state. Separate processes have no access to that state, so every process builds the same
 state itself from one place, `src/cluster.rs`:
 
-- `bio_session_config()` (`src/runner.rs`): a DataFusion `SessionConfig` with
+- `bio_session_config()` (`kernels/distributed/config.rs`): a DataFusion `SessionConfig` with
   `BioConfig::default()` registered explicitly (`interval_join_algorithm = Coitrees`,
   `interval_join_low_memory = false`) and `target_partitions` from `BIO_TARGET_PARTITIONS`;
 - `bio_ballista_config()`: the same configuration upgraded for Ballista
@@ -139,7 +142,7 @@ dist_coverage(reads_table, reads_path, targets_table, targets_path, col_chrom, c
 
 The table names only name the tables inside the provider's private session; the paths are what
 the other processes use. `bench_client` builds these calls from `--op/--left/--right/--cols`
-(`src/scenario.rs`) and renames the output to a normalized schema (`chrom_1, start_1, end_1,
+(`kernels/distributed/scenario.rs`) and renames the output to a normalized schema (`chrom_1, start_1, end_1,
 chrom_2, ...`).
 
 ## 3. Serialization
@@ -154,7 +157,7 @@ custom `TableProvider` becomes a `CustomTableScanNode` whose bytes come from the
 provided".
 
 `BioDistLogicalCodec::try_encode_table_provider` writes `DistQuery::encode()` (magic
-`0xD1570005`: the operation's `DistPayload` and the query options of `dist_options.rs`) for a
+`0xD1570005`: the operation's `DistPayload` and the query options of `kernels/distributed/dist_options.rs`) for a
 `DistBioProvider` and delegates anything else to Ballista's default codec. On the scheduler
 `SchedulerServer::parse_plan` decodes the plan, and `try_decode_table_provider` calls
 `DistQuery::decode()` and rebuilds the provider with `DistBioProvider::build`, which registers
@@ -225,7 +228,7 @@ Details that matter:
 
 ### 3.3 Encoding format
 
-`src/codec_io.rs`: little-endian integers, byte strings and strings prefixed with a `u32`
+`kernels/distributed/codec_io.rs`: little-endian integers, byte strings and strings prefixed with a `u32`
 length, booleans as one byte, schemas as protobuf bytes. No record batch is encoded: a plan
 carries no data ([section 5](#5-no-table-in-the-plan)). Each payload starts
 with a `u32` magic number, which is how a codec recognizes its own nodes and delegates everything
@@ -240,7 +243,7 @@ With the adaptive planner on, the scheduler plans a job in `TaskManager::submit_
 `DistBioProvider::scan`:
 
 1. overlap, nearest, coverage and subtract: `IndexedProbeExec` over the probe input in P equal
-   row ranges (`src/row_range.rs`), with the indexed input and, for overlap, the kernel template
+   row ranges (`kernels/distributed/row_range.rs`), with the indexed input and, for overlap, the kernel template
    planned by the vendored provider ([section 6.1](#61-overlap), sections 6.3-6.5); merge:
    `PartialMergeExec` over the input in P equal row ranges, then `SortPreservingMergeExec` and
    `FinalMergeExec` ([section 6.2](#62-merge));
@@ -307,7 +310,7 @@ ShuffleWriterExec: partitioning: UnknownPartitioning(3), metrics=[output_rows=3,
 
 **The indexed side.** `BIO_OVERLAP_INDEX_SIDE=smaller` (the default) indexes the input with fewer
 rows (from the Parquet footers; a tie or a CSV input -> df2), `right` always df2, as polars-bio
-does. The other input is the probe: read in P equal parts of rows ([row_range.rs](src/row_range.rs)),
+does. The other input is the probe: read in P equal parts of rows (`kernels/distributed/row_range.rs`),
 one part per task. The result columns are always `left_*` = df1, `right_*` = df2.
 
 **The kernel template.** The scheduler plans the same SQL join as before through the vendored
@@ -349,7 +352,7 @@ between parts - a zero-length interval of one part and a longer one of another -
 seam pass in the wrong order). Phase 2: `FinalMergeExec`, one task, reads the sorted partial
 results through `SortPreservingMergeExec` and glues the intervals that meet at the seams between the parts with
 the kernel's condition (`start < end + min_dist`, `<=` when not strict), adding up their
-`n_intervals`. For `min_dist >= 0` (a negative value is a planning error, `dist_udtf.rs`) this
+`n_intervals`. For `min_dist >= 0` (a negative value is a planning error, `kernels/distributed/dist_udtf.rs`) this
 equals merging the whole input in one pass. Only the partial results are exchanged. `dist_ops
 merge` on the CSV data in `data/`, `BIO_TARGET_PARTITIONS=2`:
 
@@ -390,7 +393,7 @@ One stage of the indexed probe: df2 of the scenario (the provider's left table) 
 rows as one batch and `NearestIntervalIndex` per chromosome (`build_nearest_indexes`, the function
 `NearestProvider::scan` uses), in mode shared written to the index file and mapped (vendor/PATCH.md
 L3); each task runs the unchanged `NearestExec` (`get_nearest_stream`) over its part of df1 with the
-shared index. The side convention and `strict` are those of `scenario.rs`.
+shared index. The side convention and `strict` are those of `kernels/distributed/scenario.rs`.
 
 ### 6.5 coverage
 
@@ -532,7 +535,7 @@ the copy against the clean upstream tag (only `pub`, re-exports, comments and th
 patches may differ), and how
 to move the patches to a new upstream version. Both patches are candidates for upstream; once
 they are released, the dependency can go back to the published crate. All construction of the
-patched nodes is confined to the `build_*_exec` functions (`src/bio_phys_codec.rs`,
+patched nodes is confined to the `build_*_exec` functions (`kernels/distributed/bio_phys_codec.rs`,
 `kernels/indexed_probe.rs`), so a different upstream API shape (constructors and getters instead of
 public fields) changes only those functions.
 
@@ -601,7 +604,7 @@ Overlap, nearest, coverage and subtract run in one stage of P tasks (`IndexedPro
 `kernels/indexed_probe.rs`). Every task streams its equal row range of the probe input through the
 unchanged kernel of the vendored crate against an index of the whole other input; the index is
 built once per query, not once per task. The options travel with the query in its payload
-(`DistQuery`, `src/dist_options.rs`), so the scheduler and every executor act on the client's
+(`DistQuery`, `kernels/distributed/dist_options.rs`), so the scheduler and every executor act on the client's
 values:
 
 | variable | values | default | meaning |
@@ -665,9 +668,9 @@ ResultStreamExec → {rows, checksum = null} → ShuffleWriterExec → client (P
 - **Endpoint and token.** The client starts the receiver (or is given one, `--stream-to URL
   --stream-token HEX`) and puts its address and a 64-bit token (from the time, the process id and a counter, unique per
   run) into the query options
-  (`DistOptions.stream_endpoint`, `src/dist_options.rs`). They travel with the query to the
+  (`DistOptions.stream_endpoint`, `kernels/distributed/dist_options.rs`). They travel with the query to the
   scheduler and every executor, and `ResultStreamExec` carries them through the physical codec
-  (`src/bio_phys_codec.rs`, tag 10). Mode `stream` without an endpoint is a plan error.
+  (`kernels/distributed/bio_phys_codec.rs`, tag 10). Mode `stream` without an endpoint is a plan error.
 - **One stream per partition of a task** (`kernels/result_stream.rs`). Each partition of
   `ResultStreamExec` opens one `do_put` with the descriptor path `[token as 16 hex digits,
   stream id]`. Ballista hands every task a plan restricted to its own partitions (the task sees
@@ -779,7 +782,7 @@ mapping; "yes" names the copy and why it is needed. Paths are abbreviated: `kern
 
 | hop | where (file:line) | copy | why |
 |---|---|---|---|
-| Parquet file → probe batches (`IndexedProbeExec`, `PartialMergeExec` input) | `src/row_range.rs` (`RowRangeParquetSource`) | no (decode) | Parquet pages are decoded into Arrow arrays once; a row group that a part's range cuts is decoded whole ([section 8](#8-known-limitations)) |
+| Parquet file → probe batches (`IndexedProbeExec`, `PartialMergeExec` input) | `kernels/distributed/row_range.rs` (`RowRangeParquetSource`) | no (decode) | Parquet pages are decoded into Arrow arrays once; a row group that a part's range cuts is decoded whole ([section 8](#8-known-limitations)) |
 | probe batches → kernel | `kernels/indexed_probe.rs:499`, `:504`, `:542` | no | the kernel's child is the task's probe scan; batches are passed as `Arc`s |
 | indexed input → overlap index (build) | `ranges/physical_planner/joins/interval_join.rs:902` | yes | `build_left_data` concatenates the indexed input into one batch and builds the COITrees from it, as polars-bio does; once per query (`shared`) or per executor (`local`) |
 | indexed input → nearest index (build) | `kernels/indexed_probe.rs:331`, `:308` | yes | one batch of the indexed input (`concat_batches`) and the sorted per-chromosome arrays of `build_nearest_indexes` |
@@ -806,4 +809,4 @@ mapping; "yes" names the copy and why it is needed. Paths are abbreviated: `kern
 | socket → receiver (mode `stream`, Rust receiver) | `kernels/flight_stream.rs`, tonic `codec/decode.rs:281`, arrow-flight `decode.rs:344` | yes (once or twice) | tonic copies the HTTP/2 frames of a message into its decode buffer; the message body is then wrapped as an Arrow buffer without a copy when it is 64-byte aligned, otherwise copied once more to align it; the batch is counted (or hashed, mode `stream-checksum`) and dropped |
 | sink → client (mode `stream`) | Ballista shuffle writer, Flight `do_get` | yes (one row per task) | as in mode A: `{rows, checksum = null}` of each task, after its stream is consumed |
 | result → client (mode `full`) | Ballista shuffle writer, Flight `do_get` | yes | every result row crosses processes (IPC file, then `do_get` with LZ4, [section 7](#7-ballista-55-configuration)) |
-| task plan → executor | `src/dist_provider.rs` (`task_plan_is_small`) | no data | the plan carries paths, schemas, row ranges and the kernel template, about 7 KB ([section 5](#5-no-table-in-the-plan)) |
+| task plan → executor | `kernels/distributed/dist_provider.rs` (`task_plan_is_small`) | no data | the plan carries paths, schemas, row ranges and the kernel template, about 7 KB ([section 5](#5-no-table-in-the-plan)) |
