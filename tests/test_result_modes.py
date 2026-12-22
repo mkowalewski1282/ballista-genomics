@@ -23,11 +23,12 @@ import subprocess
 import sys
 import time
 
+import polars as pl
 import pytest
 
 from tests.support.flight_receivers import STREAM_END_MARKER, CountingReceiver, FailingReceiver
 from tests.support.kernels import kernels_dir
-from tests.support.ops import OPS, UNARY_OPS
+from tests.support.ops import OPS, OUTPUT_COLUMNS, UNARY_OPS
 from tests.test_ballista_parquet import BALLISTA_DIR, check_result, op_args, run_client
 
 
@@ -221,3 +222,52 @@ def test_end_marker_matches_the_sender():
     # The sender is the Flight transport of genomics-interval-kernels (feature `flight`).
     source = (kernels_dir() / "src" / "flight_stream.rs").read_text()
     assert f'STREAM_END_MARKER: &[u8] = b"{STREAM_END_MARKER.decode()}";' in source
+
+
+@pytest.mark.parametrize("op", OPS)
+def test_parquet_mode_writes_the_whole_result(op, parquet_dirs, tmp_path):
+    """Result mode parquet: every task of the last stage writes its part of the result to its own
+    file; together the files hold the result of mode A (rows and checksum), in the normalized
+    schema."""
+    args = scenario_args(op, parquet_dirs)
+    checksum = report([*args, "--result-mode", "checksum"])
+    out = tmp_path / "out"
+    out.mkdir()
+    r = report([*args, "--result-mode", "parquet", "--parquet-dir", str(out)])
+    files = sorted(out.glob("*.parquet"))
+    # One file per partition of the last stage: the BIO_TARGET_PARTITIONS (4) parts of the probe
+    # input, one task for merge's final phase.
+    assert len(files) == (1 if op in UNARY_OPS else 4), [f.name for f in files]
+    df = pl.read_parquet(files)
+    assert r["rows"] == checksum["rows"] == df.height
+    assert tuple(df.columns) == OUTPUT_COLUMNS[op]
+    assert r["checksum"] is None
+    assert r["extra"]["result_mode"] == "parquet"
+    assert r["extra"]["sync_s"] >= 0
+    merged = tmp_path / "merged.parquet"
+    df.write_parquet(merged)
+    c = run_client(["--op", op, "--checksum", str(merged)], env=env_with())
+    assert c.returncode == 0, c.stderr
+    assert json.loads(c.stdout)["checksum"] == checksum["checksum"]
+
+
+@pytest.mark.parametrize(
+    "extra_args, message",
+    [
+        (["--result-mode", "parquet"], "--parquet-dir"),
+        (["--result-mode", "count", "--parquet-dir", "."], "--parquet-dir"),
+        (["--result-mode", "parquet", "--parquet-dir", "missing-directory"], "--parquet-dir"),
+        (["--result-mode", "parquet", "--parquet-dir", "NOT_EMPTY"], "not empty"),
+        (["--result-mode", "parquet", "--parquet-dir", "EMPTY", "--output", "x.parquet"], "cannot be combined with --output"),
+    ],
+)
+def test_parquet_cli_usage_errors(extra_args, message, parquet_dirs, tmp_path):
+    empty, not_empty = tmp_path / "empty", tmp_path / "not_empty"
+    empty.mkdir()
+    not_empty.mkdir()
+    (not_empty / "part-old-0.parquet").write_bytes(b"")
+    extra_args = [{"EMPTY": str(empty), "NOT_EMPTY": str(not_empty)}.get(a, a) for a in extra_args]
+    r = run_client([*scenario_args("overlap", parquet_dirs), *extra_args], env=env_with())
+    assert r.returncode == 2, f"exit code {r.returncode}, stderr: {r.stderr}"
+    assert message in r.stderr
+    assert r.stdout == ""

@@ -29,6 +29,7 @@ use genomics_interval_kernels::result_sink::{normalized_columns, result_mode_sch
 
 use crate::dist_options::ResultMode;
 use crate::dist_payload::{DistPayload, DistQuery};
+use crate::result_parquet::ResultParquetExec;
 use crate::result_stream::ResultStreamExec;
 use crate::row_range::RowRangeProbe;
 use crate::runner::bio_session_config;
@@ -101,12 +102,13 @@ impl TableProvider for DistBioProvider {
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        // Mode stream without an endpoint (or an endpoint outside mode stream) is a plan error.
+        // Mode stream without an endpoint, mode parquet without a directory (or either outside
+        // its mode) is a plan error.
         self.query.options.validate()?;
         let mode = self.query.options.result_mode;
-        // In result mode A and in mode stream the projection refers to the sink's rows: the
-        // operation is planned whole and the sink (`ResultSinkExec`, `ResultStreamExec`) goes on
-        // top.
+        // In result mode A and in modes stream and parquet the projection refers to the sink's
+        // rows: the operation is planned whole and the sink (`ResultSinkExec`, `ResultStreamExec`,
+        // `ResultParquetExec`) goes on top.
         let probe = RowRangeProbe { partitions: state.config().target_partitions() };
         let index = self.query.options.index_params();
         let plan = plan_operation(&self.session, state, &self.query.payload, &probe, &index).await?;
@@ -115,9 +117,13 @@ impl TableProvider for DistBioProvider {
         }
         let payload = &self.query.payload;
         let columns = normalized_columns(payload.op(), payload.cols());
-        let sink: Arc<dyn ExecutionPlan> = match &self.query.options.stream_endpoint {
-            Some(endpoint) if mode == ResultMode::Stream => {
+        let options = &self.query.options;
+        let sink: Arc<dyn ExecutionPlan> = match (mode, &options.stream_endpoint, &options.parquet_dir) {
+            (ResultMode::Stream, Some(endpoint), _) => {
                 Arc::new(ResultStreamExec::try_new(plan, payload.op(), columns, endpoint.clone())?)
+            }
+            (ResultMode::Parquet, _, Some(dir)) => {
+                Arc::new(ResultParquetExec::try_new(plan, payload.op(), columns, dir.clone())?)
             }
             _ => Arc::new(ResultSinkExec::try_new(plan, payload.op(), mode, columns)?),
         };

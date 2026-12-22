@@ -270,7 +270,7 @@ mod query_tests {
 
     #[test]
     fn query_encode_decode_round_trip() {
-        let modes = [ResultMode::Full, ResultMode::Count, ResultMode::Checksum, ResultMode::Stream];
+        let modes = [ResultMode::Full, ResultMode::Count, ResultMode::Checksum, ResultMode::Stream, ResultMode::Parquet];
         let index = [(IndexMode::Shared, OverlapSide::Smaller), (IndexMode::Local, OverlapSide::Right)];
         for payload in payloads() {
             for (mode, (index_mode, overlap_side)) in modes.iter().zip(index.iter().cycle()) {
@@ -287,6 +287,7 @@ mod query_tests {
                         overlap_side: *overlap_side,
                         index_dir: PathBuf::from("/tmp/bio index"),
                         stream_endpoint,
+                        parquet_dir: (*mode == ResultMode::Parquet).then(|| PathBuf::from("/tmp/bench output")),
                     },
                 };
                 assert_eq!(DistQuery::decode(&query.encode()), Some(query.clone()));

@@ -31,7 +31,12 @@
 //! `rows` is the tasks' sum, `checksum` is `null` and the timing ends with the query; the external
 //! receiver keeps its own clock from `extra.t_submit_unix` (wall-clock seconds when the query
 //! is sent) to its last batch, and checks its rows against `rows`. `extra.receiver` is `rust` or
-//! `external`; `extra.t_done_unix` is the wall-clock end of the query. Cluster mode as in `dist_ops`:
+//! `external`; `extra.t_done_unix` is the wall-clock end of the query. `--result-mode parquet
+//! --parquet-dir DIR` is mode `parquet`: every partition of the last stage writes its result to its
+//! own Parquet file in DIR (an existing, empty directory; `result_parquet.rs`) and returns one
+//! row with its row count; the timing ends with the last of these rows (every file closed), then
+//! `sync` writes the files to the disk and its time is `extra.sync_s`; `checksum` is `null`.
+//! Cluster mode as in `dist_ops`:
 //! `BALLISTA_SCHEDULER_URL` -> an external scheduler, unset -> in-process standalone.
 //! `--output` additionally writes the result to Parquet (correctness tests).
 //!
@@ -45,6 +50,7 @@
 //! Exit codes: 0 - success, 1 - execution error, 2 - bad arguments or environment.
 
 use std::fs::File;
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ballista_core::extension::SessionConfigExt;
@@ -70,7 +76,7 @@ use futures::StreamExt;
 const USAGE: &str = "usage:
   bench_client --op <overlap|nearest|coverage|merge|subtract> --left <PATH>
                [--right <PATH>] [--cols <contig,start,end>] [--output <FILE.parquet>]
-               [--result-mode <MODE>] [--stream-to <URL> --stream-token <HEX>]
+               [--result-mode <MODE>] [--stream-to <URL> --stream-token <HEX>] [--parquet-dir <DIR>]
   bench_client --op <OPERATION> --checksum <FILE.parquet>
   bench_client --op <OPERATION> --left <PATH> [--right <PATH>] [--cols <contig,start,end>]
                [--result-mode <MODE>] --explain-analyze <FILE.txt>
@@ -82,6 +88,9 @@ const USAGE: &str = "usage:
   added up by the client (not with --output); stream-count / stream-checksum - mode stream:
   the last stage sends the result over Arrow Flight to a receiver that counts the rows (and
   computes the checksum), built into this client unless --stream-to is given.
+  parquet - mode parquet: every task of the last stage writes its part of the result to its own
+  Parquet file in --parquet-dir (an existing, empty directory); `sync` after the clock, its time
+  in extra.sync_s.
   --stream-to, --stream-token: an external receiver (grpc://HOST:PORT) and the token of the run
   (hexadecimal u64) - both or neither, only with stream-count / stream-checksum.
   --checksum: checksum of a file in the normalized schema, without running an operation.
@@ -118,7 +127,7 @@ fn parse(args: &[String]) -> std::result::Result<Mode, String> {
         args,
         &[
             "--op", "--left", "--right", "--cols", "--output", "--checksum", "--explain-analyze",
-            "--result-mode", "--stream-to", "--stream-token",
+            "--result-mode", "--stream-to", "--stream-token", "--parquet-dir",
         ],
         &["--version-info"],
     )?;
@@ -137,7 +146,7 @@ fn parse(args: &[String]) -> std::result::Result<Mode, String> {
         if let Some(other) =
             [
                 "--left", "--right", "--cols", "--output", "--explain-analyze", "--result-mode",
-                "--stream-to", "--stream-token",
+                "--stream-to", "--stream-token", "--parquet-dir",
             ]
             .into_iter()
             .find(|f| flags.contains_key(*f))
@@ -156,6 +165,10 @@ fn parse(args: &[String]) -> std::result::Result<Mode, String> {
     let mut options = DistOptions::from_env()?.with_result_mode(result_mode);
     if let Some(endpoint) = external_receiver(&flags, result_mode)? {
         options = options.with_stream_endpoint(endpoint);
+        options.validate().map_err(|e| e.to_string())?;
+    }
+    if let Some(dir) = parquet_dir(&flags, result_mode)? {
+        options = options.with_parquet_dir(dir);
         options.validate().map_err(|e| e.to_string())?;
     }
     let cols_raw: String =
@@ -216,6 +229,30 @@ fn external_receiver(
     }
 }
 
+/// `--parquet-dir DIR`: required by `--result-mode parquet` and refused by the other modes; an
+/// existing, empty directory (the tasks refuse to overwrite a file, and a file left by another
+/// run would be counted with this one's), made absolute for the executors.
+fn parquet_dir(
+    flags: &ballista_genomics::cli::Flags,
+    result_mode: ResultMode,
+) -> std::result::Result<Option<PathBuf>, String> {
+    let dir = optional::<String>(flags, "--parquet-dir")?;
+    match (result_mode, dir) {
+        (ResultMode::Parquet, None) => Err("--result-mode parquet needs --parquet-dir DIR".to_string()),
+        (ResultMode::Parquet, Some(dir)) => {
+            let path = std::path::absolute(&dir).map_err(|e| format!("--parquet-dir {dir}: {e}"))?;
+            let mut entries = std::fs::read_dir(&path)
+                .map_err(|e| format!("--parquet-dir {}: not a readable directory: {e}", path.display()))?;
+            if entries.next().is_some() {
+                return Err(format!("--parquet-dir {}: not empty", path.display()));
+            }
+            Ok(Some(path))
+        }
+        (_, None) => Ok(None),
+        (mode, Some(_)) => Err(format!("--parquet-dir needs --result-mode parquet, not {}", mode.as_str())),
+    }
+}
+
 /// Ballista logs on stderr - only when `RUST_LOG` is set (diagnostics; stdout is the
 /// protocol, and by default stderr should contain only the error message).
 fn init_logging() {
@@ -260,6 +297,8 @@ struct Report {
     peak_rss_bytes: u64,
     /// Mode stream only.
     stream: Option<StreamReport>,
+    /// Mode parquet only: the time of `sync` after the clock (the written files reaching the disk).
+    sync_s: Option<f64>,
 }
 
 struct StreamReport {
@@ -298,6 +337,7 @@ async fn run(
 ) -> Result<Report> {
     match options.result_mode {
         ResultMode::Count | ResultMode::Checksum => return run_result_mode_a(scenario, options).await,
+        ResultMode::Parquet => return run_result_mode_parquet(scenario, options).await,
         ResultMode::Stream => {
             let receive = receive
                 .ok_or_else(|| DataFusionError::Internal("result mode stream without a receiver mode".into()))?;
@@ -343,6 +383,7 @@ async fn run(
         target_partitions,
         peak_rss_bytes: peak_rss_bytes()?,
         stream: None,
+        sync_s: None,
     })
 }
 
@@ -399,6 +440,40 @@ async fn run_result_mode_a(scenario: &Scenario, options: DistOptions) -> Result<
         target_partitions,
         peak_rss_bytes: peak_rss_bytes()?,
         stream: None,
+        sync_s: None,
+    })
+}
+
+/// Result mode parquet: every task of the last stage writes its part of the result to its own file
+/// in `options.parquet_dir` and returns one row `{rows, null}`; the client adds the rows up. The
+/// timing ends with the last of these rows - every task has closed its file by then. After the
+/// clock, `sync` writes the files' pages to the disk; its time is `sync_s` (`extra.sync_s`).
+async fn run_result_mode_parquet(scenario: &Scenario, options: DistOptions) -> Result<Report> {
+    let ctx = connect_with_options(options).await?;
+    let target_partitions = ctx.state().config().target_partitions();
+    reset_peak_rss()?;
+    let t0 = Instant::now();
+    let (rows, _, first_batch) = add_up_summary_rows(&ctx, scenario, t0).await?;
+    let total = t0.elapsed();
+    let peak_rss_bytes = peak_rss_bytes()?;
+    let t = Instant::now();
+    let status = std::process::Command::new("sync").status()?;
+    if !status.success() {
+        return Err(DataFusionError::Execution(format!("sync after the run failed: {status}")));
+    }
+    let sync_s = t.elapsed().as_secs_f64();
+    Ok(Report {
+        rows,
+        checksum: None,
+        result_mode: ResultMode::Parquet.as_str(),
+        t_total_s: total.as_secs_f64(),
+        first_batch_s: first_batch.unwrap_or(total).as_secs_f64(),
+        last_batch_s: None,
+        checksum_s: 0.0,
+        target_partitions,
+        peak_rss_bytes,
+        stream: None,
+        sync_s: Some(sync_s),
     })
 }
 
@@ -454,13 +529,15 @@ async fn run_stream(
         target_partitions,
         peak_rss_bytes: peak_rss_bytes()?,
         stream: Some(StreamReport { receiver: receiver_name, t_submit_unix, t_done_unix, stream_rows }),
+        sync_s: None,
     })
 }
 
 /// An extra, unmeasured run: the EXPLAIN ANALYZE plan with operator metrics, written to a
 /// file. Returns the number of bytes written. In result mode A the plan includes the sink; in
 /// mode stream the plan's tasks send their result, to the built-in receiver unless `--stream-to`
-/// names one (the received rows are not checked: the run is not measured).
+/// names one (the received rows are not checked: the run is not measured); in mode parquet they
+/// write a full set of result files into `--parquet-dir`, which is not empty afterwards.
 async fn explain(
     scenario: &Scenario,
     file: &str,
@@ -580,14 +657,15 @@ async fn main() {
                     )
                 });
                 let last_batch = r.last_batch_s.map_or(String::new(), |s| format!(", \"last_batch_s\": {s:.6}"));
+                let sync = r.sync_s.map_or(String::new(), |s| format!(", \"sync_s\": {s:.6}"));
                 format!(
                     "{{\"rows\": {}, \"checksum\": {}, \"t_total_s\": {:.6}, \
                      \"phases\": {{\"first_batch_s\": {:.6}{}}}, \
                      \"extra\": {{\"target_partitions\": {}, \"checksum_s\": {:.9}, \
-                     \"result_mode\": \"{}\"{}}}, \
+                     \"result_mode\": \"{}\"{}{}}}, \
                      \"peak_rss_bytes\": {}}}",
                     r.rows, checksum, r.t_total_s, r.first_batch_s, last_batch, r.target_partitions,
-                    r.checksum_s, r.result_mode, stream, r.peak_rss_bytes
+                    r.checksum_s, r.result_mode, stream, sync, r.peak_rss_bytes
                 )
             })
         }

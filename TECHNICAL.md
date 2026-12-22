@@ -94,6 +94,7 @@ Module map:
 | `index_file`, `index_lock`, `index_registry` | the index file (mapped, no copy), the build-once lock protocol, the per-process registry |
 | `row_range` | `RowRangeParquetSource`, `row_range_scan`: the probe input in P equal parts of rows |
 | `result_sink` | `ResultSinkExec`: result mode A; `NormalizedColumns`, `RenamedColumns` |
+| `result_parquet` | re-export of the kernels' `ResultParquetExec` (result mode parquet) and the tests that need this crate's codec and planning |
 | `result_stream` | re-export of the kernels' `ResultStreamExec` (result mode stream) and the tests that need this crate's codec and planning |
 | `flight_stream` | re-export of the kernels' Flight transport of mode stream (`send_stream`, `StreamReceiver`) |
 | `two_phase_merge` | `PartialMergeExec`, `FinalMergeExec`: merge in two phases |
@@ -186,7 +187,8 @@ physical codec; our nodes go through the chain
 
 ```text
 BioRangesPhysicalCodec        magic 0xD1570003 + tag: DataSourceExec with RowRangeParquetSource (5),
-                                ResultSinkExec (6), IndexedProbeExec (7), PartialMergeExec (8), FinalMergeExec (9)
+                                ResultSinkExec (6), IndexedProbeExec (7), PartialMergeExec (8), FinalMergeExec (9),
+                                ResultStreamExec (10), ResultParquetExec (11)
   -> IntervalJoinPhysicalCodec   magic 0xD1570002: IntervalJoinExec (in the overlap template)
        -> BallistaPhysicalExtensionCodec (Ballista's default)
 ```
@@ -199,6 +201,8 @@ inputs }`), so each codec writes only the node's own parameters:
 | `IndexedProbeExec` | the operation and its flags, `query_id`, index mode and `BIO_INDEX_DIR`, the indexed table (name, path) and columns, the probe columns, the result schema, **the kernel template as a nested plan** (encoded with this codec: no data, the indexed input only as a file scan) | `IndexedProbeExec::try_new` with the probe input (the node's child) |
 | `DataSourceExec` with `RowRangeParquetSource` | the same scan with the plain `ParquetSource` (datafusion-proto), the planned rows per partition, the row range of every file | the scan with `RowRangeParquetSource` and the files' row ranges (`ParquetRowSelection`) |
 | `ResultSinkExec` | operation, result mode, the normalized column mapping | `ResultSinkExec::try_new` |
+| `ResultStreamExec` | operation, the normalized column mapping, the receiver's URL and the run's token | `ResultStreamExec::try_new` |
+| `ResultParquetExec` | operation, the normalized column mapping, the directory of the result files | `ResultParquetExec::try_new` |
 | `IntervalJoinExec` | `on` pairs and the filter expression as `PhysicalExprNode` (`serialize_physical_expr`), the filter's column indices and sides, `join_type`, `partition_mode`, `null_equals_null`, algorithm, low-memory flag | the filter's intermediate schema from the column indices and the input schemas; `ColIntervals` with `parse_intervals` (the function the optimizer rule uses); the node with `IntervalJoinExec::try_new` |
 | `PartialMergeExec`, `FinalMergeExec` | columns, `min_dist`, `strict` | `try_new` with the node's child (the output schema follows from the columns) |
 
@@ -733,10 +737,41 @@ ResultStreamExec → {rows, checksum = null} → ShuffleWriterExec → client (P
   aborted); dropping a `StreamReceiver` aborts it. Connections tonic has already accepted run
   in tasks of their own until their streams end; `bench_client` exits right after `finish`.
 
+## Result files (mode parquet)
+
+Mode `parquet` (`bench_client --result-mode parquet --parquet-dir DIR`) puts
+`ResultParquetExec` of genomics-interval-kernels (`result_parquet`) at the top of the last stage,
+where mode A has `ResultSinkExec` and mode stream `ResultStreamExec`; the codec carries the
+operation, the normalized columns and the directory (tag 11), and the query options carry the
+directory to the tasks (`DistOptions::parquet_dir`, absolute: the executors run in other working
+directories).
+
+```text
+kernel → ResultParquetExec (rename, no copy) → Parquet writer of arrow-rs (encoding on the task's thread)
+       → DIR/part-<task attempt>-<partition>.parquet (tokio::fs), closed before the summary row
+ResultParquetExec → {rows, checksum = null} → ShuffleWriterExec → client (P summary rows)
+```
+
+- **No data between tasks.** Every task writes its own file; nothing is gathered into one task
+  (DataFusion's own `COPY TO` / `write_parquet` needs a single input partition, which in Ballista
+  would be one more stage reading every partition).
+- **Where the clock stops.** At the last summary row: every task has closed its file (footer
+  written, the writer flushed and shut down) - the files are complete and readable, their pages
+  in the page cache. `bench_client` then runs `sync` and reports its time in `extra.sync_s`, so
+  close time + `sync_s` is the time to the disk.
+- **The directory.** It must exist and be empty: a task refuses to overwrite a file, and a file
+  left by another run would be counted with this one's. On one host it is a local directory; on
+  a cluster it has to be shared by the executors or local to every node (then the files of a
+  result are spread over the nodes).
+- **File settings** (`result_writer_properties`): snappy, row groups of 1,048,576 rows, dictionary
+  encoding, DataFusion's page and statistics defaults, the Arrow schema kept in the metadata - the
+  settings polars-bio writes with in the benchmark (genomics-engines-bench).
+
 ## Copy audit
 
 Every hop of the data from the input files to the result, for the nodes of this crate
-(`ResultSinkExec`, `ResultStreamExec`, `IndexedProbeExec`, `PartialMergeExec`, `FinalMergeExec`) and the kernels
+(`ResultSinkExec`, `ResultStreamExec`, `ResultParquetExec`, `IndexedProbeExec`, `PartialMergeExec`,
+`FinalMergeExec`) and the kernels
 they run. "No" means the batches or buffers are passed by reference (`Arc`) or borrowed from a
 mapping; "yes" names the copy and why it is needed. Paths are abbreviated: `kernels/` =
 `src/` of genomics-interval-kernels (at the pinned commit), `ranges/` =
@@ -767,6 +802,7 @@ mapping; "yes" names the copy and why it is needed. Paths are abbreviated: `kern
 | result → stream (`ResultStreamExec`, mode `stream`) | `kernels/result_stream.rs`, `kernels/result_sink.rs:110` | no | all columns renamed to the normalized schema by `Arc` (`RenamedColumns`); the batches are passed to the sender as they come |
 | view columns → sender (mode `stream`) | `kernels/result_stream.rs` (`to_wire_types`) | yes (`Utf8View`, `BinaryView` columns) | cast to `Utf8` / `Binary`: offsets and the bytes of every value are copied. A view column keeps every data buffer of the arrays it was taken from (`take`, `concat_batches`, Parquet pages), which Arrow IPC would send with every batch (1078 instead of 48 bytes per row of overlap fBrain-DS14718 × exons); without them a view still takes 16 bytes per value, a contig name as offset and bytes about 8. Overlap 7-8: 14.75 GB as views, 10.18 GB as offsets and bytes on the wire; the receivers get `Utf8` where the kernels produce `Utf8View` |
 | stream → socket (mode `stream`, sender) | `kernels/flight_stream.rs`, prost `encoding.rs:663` | yes (twice) | `FlightDataEncoder` writes the buffers of every batch into the body of a Flight message (Arrow IPC, uncompressed, split at about 2 MiB); prost then copies the message into tonic's send buffer, which hyper writes to the TCP socket. At most `STREAM_CHANNEL_CAPACITY` (2) batches wait between the operation and the encoder |
+| result → file (`ResultParquetExec`, mode `parquet`) | `kernels/result_parquet.rs`, `kernels/result_sink.rs:110`, parquet 59.3.2 `arrow_writer`, tokio `fs::File` | yes (encoding, then three copies of the encoded bytes) | all columns renamed to the normalized schema by `Arc` (`RenamedColumns`); the Parquet writer of arrow-rs encodes every value into the pages of the open row group (dictionary indices, plain values, snappy) - the format change Parquet needs, not a copy of Arrow buffers. When a row group is complete (1,048,576 rows) its encoded pages are copied into the writer's buffer (so a task holds about twice one encoded row group for a moment), `tokio::fs::File` copies that buffer in chunks of up to 2 MiB to a blocking thread, and `write(2)` copies them into the page cache, where they stay until the kernel writes them to the disk (`sync` after the clock) |
 | socket → receiver (mode `stream`, Rust receiver) | `kernels/flight_stream.rs`, tonic `codec/decode.rs:281`, arrow-flight `decode.rs:344` | yes (once or twice) | tonic copies the HTTP/2 frames of a message into its decode buffer; the message body is then wrapped as an Arrow buffer without a copy when it is 64-byte aligned, otherwise copied once more to align it; the batch is counted (or hashed, mode `stream-checksum`) and dropped |
 | sink → client (mode `stream`) | Ballista shuffle writer, Flight `do_get` | yes (one row per task) | as in mode A: `{rows, checksum = null}` of each task, after its stream is consumed |
 | result → client (mode `full`) | Ballista shuffle writer, Flight `do_get` | yes | every result row crosses processes (IPC file, then `do_get` with LZ4, [section 7](#7-ballista-55-configuration)) |
