@@ -1,5 +1,5 @@
 """The probe input is split into P equal parts of rows, read by a standard `DataSourceExec`
-with `RowRangeParquetSource` (src/row_range.rs), and the row ranges reach the executors through
+with `RowRangeParquetSource` (distributed/row_range.rs of genomics-interval-kernels), and the row ranges reach the executors through
 the physical codec.
 
 Coverage is the first operation on this path: its probe side (the scenario's df1) goes through

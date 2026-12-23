@@ -7,11 +7,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ballista::prelude::SessionContextExt;
-use datafusion::arrow::array::{Array, StringArray};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::{DataFusionError, Result};
-use datafusion::prelude::{SessionConfig, SessionContext as DFSessionContext};
+use datafusion::prelude::SessionContext as DFSessionContext;
 
+pub use genomics_interval_kernels::distributed::config::{
+    DEFAULT_TARGET_PARTITIONS, TARGET_PARTITIONS_ENV, bio_session_config, target_partitions,
+};
+
+use crate::bench::explain_text;
 use crate::cluster::{bio_ballista_config, bio_session_state};
 use crate::dist_options::DistOptions;
 use crate::dist_payload::{DistOp, DistOpCodec};
@@ -37,32 +41,6 @@ fn output_dir() -> PathBuf {
 /// Address of the external scheduler from `BALLISTA_SCHEDULER_URL`; an empty value = unset.
 pub fn scheduler_url() -> Option<String> {
     std::env::var(SCHEDULER_URL_ENV).ok().filter(|url| !url.is_empty())
-}
-
-/// The target number of partitions (`target_partitions`) for ALL sessions - the client,
-/// scheduler, executors and the providers' internal sessions. For parallelism P the benchmark
-/// orchestrator sets it to `max(P, 2)` (one executor per CPU with one slot each; values below 2
-/// are rejected, see `target_partitions`) in the environment
-/// of every cluster process and of the client - a mismatch between processes would silently
-/// break the distribution (see `bio_session_config`). Unset or empty -> 4 (the value used
-/// before it became configurable).
-pub const TARGET_PARTITIONS_ENV: &str = "BIO_TARGET_PARTITIONS";
-pub const DEFAULT_TARGET_PARTITIONS: usize = 4;
-
-/// The value of `BIO_TARGET_PARTITIONS`: an integer >= 2. The binaries validate it at start-up.
-/// The bound comes from plans with a hash shuffle by chromosome, which DataFusion does not insert
-/// at 1 partition (so they ran in one stage). The plans of the operations no longer shuffle by
-/// chromosome (equal row ranges, `row_range.rs`) and would be correct at 1; the bound is kept so
-/// that the binaries and the benchmark's `max(P, 2)` mapping stay as they are.
-pub fn target_partitions() -> std::result::Result<usize, String> {
-    match std::env::var(TARGET_PARTITIONS_ENV) {
-        Ok(v) if !v.is_empty() => v
-            .parse::<usize>()
-            .ok()
-            .filter(|n| *n >= 2)
-            .ok_or_else(|| format!("{TARGET_PARTITIONS_ENV}: expected an integer ≥ 2, got {v:?}")),
-        _ => Ok(DEFAULT_TARGET_PARTITIONS),
-    }
 }
 
 /// The gRPC message size limit (bytes) of the client, scheduler and executors. Task plans
@@ -118,29 +96,6 @@ pub async fn connect_with_options(options: DistOptions) -> Result<DFSessionConte
         ctx.register_udtf(o.udtf_name(), Arc::new(DistTableFunction::new(o, options.clone())));
     }
     Ok(ctx)
-}
-
-/// The session configuration used BOTH by the client/scheduler session AND by the
-/// internal sessions built in `DistBioProvider::build()`.
-///
-/// Why a single place: the internal session builds the physical plans of the children
-/// (`create_physical_plan()`), so it decides the number of partitions on which the
-/// scheduler's `EnsureRequirements` rule (DataFusion 55; it replaced `EnforceDistribution`)
-/// later bases the decision whether to insert a shuffle.
-/// A mismatch between these configurations silently broke the distribution.
-///
-/// `target_partitions >= 2`: see `target_partitions`.
-///
-/// We register `BioConfig::default()` explicitly, even though `new_with_bio()` does not
-/// require it - so that `interval_join_algorithm = Coitrees` and
-/// `interval_join_low_memory = false` are written out rather than silently taken
-/// from the defaults. `IntervalJoinPhysicalCodec` assumes exactly these values (they
-/// cannot be read from a node instance), so the invariant is better visible in the code.
-pub fn bio_session_config() -> SessionConfig {
-    // The binaries validate the variable at start-up (a usage error, exit code 2), so an
-    // invalid value here is a programmer error.
-    let partitions = target_partitions().unwrap_or_else(|e| panic!("{e}"));
-    genomics_interval_kernels::session::bio_session_config(partitions)
 }
 
 pub struct OpSpec {
@@ -274,7 +229,7 @@ pub async fn run(op: DistOp) -> Result<()> {
     match ctx.sql(&format!("EXPLAIN ANALYZE {}", s.sql)).await {
         Ok(df) => match df.collect().await {
             Ok(batches) => {
-                std::fs::write(&explain_txt, extract_text(&batches))?;
+                std::fs::write(&explain_txt, explain_text(&batches))?;
                 println!(
                     "Distributed plan (EXPLAIN ANALYZE) written to {}",
                     explain_txt.display()
@@ -299,24 +254,4 @@ fn write_csv(batches: &[RecordBatch], path: &Path) -> Result<()> {
         writer.write(batch)?;
     }
     Ok(())
-}
-
-/// Extracts the raw text from an EXPLAIN result (string columns) instead of
-/// formatting it with `pretty_format_batches` - the plan is multi-line and
-/// ASCII framing would destroy its structure, and the tests parse it with a regex.
-pub fn extract_text(batches: &[RecordBatch]) -> String {
-    let mut out = String::new();
-    for batch in batches {
-        for col in batch.columns() {
-            if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
-                for i in 0..arr.len() {
-                    if !arr.is_null(i) {
-                        out.push_str(arr.value(i));
-                        out.push('\n');
-                    }
-                }
-            }
-        }
-    }
-    out
 }
