@@ -6,7 +6,8 @@
 //! {"target_partitions": P, "checksum_s": C}, "peak_rss_bytes": M}`.
 //!
 //! - time: from sending the query (`ctx.sql`) to receiving the last batch - excluding process
-//!   start-up and the connection to the cluster; `phases.first_batch_s` - time to the first batch;
+//!   start-up; Ballista connects to the scheduler and to the executors while the query runs, so the
+//!   connections are inside the time; `phases.first_batch_s` - time to the first batch;
 //! - checksum: `checksum.rs`, computed AFTER the clock is stopped, on the batches held in
 //!   memory; its time is `extra.checksum_s`;
 //! - peak memory: VmHWM of this process, the counter reset right before the query;
