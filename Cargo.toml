@@ -26,7 +26,7 @@ datafusion-proto = "55"
 # A local checkout is used only through an explicit `cargo --config <file>` with a `[patch]`
 # section (README of genomics-interval-kernels), never through a committed file.
 # The same rev as in [dev-dependencies] (keep both in sync).
-genomics-interval-kernels = { git = "https://github.com/mkowalewski1282/genomics-interval-kernels", rev = "fc803a72c8a5f81e3398495eb75b496e026eba83", features = ["distributed"] }
+genomics-interval-kernels = { git = "https://github.com/mkowalewski1282/genomics-interval-kernels", rev = "2ab75c93e3336220db225c24c107ce56b69db310", features = ["distributed"] }
 
 tokio = { version = "1", features = ["full"] }
 
@@ -35,7 +35,7 @@ tokio = { version = "1", features = ["full"] }
 tempfile = "3.27"
 # The helpers of the unit tests (random interval batches, a Parquet directory).
 # The same rev as in [dependencies] (keep both in sync).
-genomics-interval-kernels = { git = "https://github.com/mkowalewski1282/genomics-interval-kernels", rev = "fc803a72c8a5f81e3398495eb75b496e026eba83", features = ["test-util", "distributed"] }
+genomics-interval-kernels = { git = "https://github.com/mkowalewski1282/genomics-interval-kernels", rev = "2ab75c93e3336220db225c24c107ce56b69db310", features = ["test-util", "distributed"] }
 
 # The development machine has only 3.5GB of RAM - linking these binaries (Ballista
 # scheduler + executor + all of DataFusion + bio-function-ranges) with full debug info
